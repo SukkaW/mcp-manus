@@ -54,9 +54,9 @@ describe('mcp/server', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  it('lists the seven tools; the async-capable ones carry no output schema', async () => {
+  it('lists the eight tools; the async-capable ones carry no output schema', async () => {
     const { tools } = await client.listTools();
-    expect(tools.map((tool) => tool.name).sort()).toEqual(['manus_confirm', 'manus_delegate', 'manus_get', 'manus_help', 'manus_reply', 'manus_stop', 'manus_wait']);
+    expect(tools.map((tool) => tool.name).sort()).toEqual(['manus_confirm', 'manus_delegate', 'manus_download', 'manus_get', 'manus_help', 'manus_reply', 'manus_stop', 'manus_wait']);
     const delegate = tools.find((tool) => tool.name === 'manus_delegate')!;
     expect(Object.keys((delegate.inputSchema as { properties: Record<string, unknown> }).properties)).toInclude('prompt');
     expect(delegate.outputSchema).toEqual(undefined);

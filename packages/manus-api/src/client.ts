@@ -55,8 +55,10 @@ export interface ManusClientOptions {
   onUnauthorized?: () => void | Promise<void>,
   baseUrl?: string,
   fetch?: typeof globalThis.fetch,
-  /** Per request. */
+  /** Per API request. */
   timeoutMs?: number,
+  /** Per presigned upload or download, which can carry a whole artifact. */
+  transferTimeoutMs?: number,
   /** Shared budget for `task.detail` and `task.listMessages`; see `createPollQueue`. */
   pollQueue?: PollQueue,
   sleep?: (ms: number) => Promise<void>
@@ -103,12 +105,14 @@ export class ManusClient {
   private readonly baseUrl: string;
   private readonly fetch: typeof globalThis.fetch;
   private readonly timeoutMs: number;
+  private readonly transferTimeoutMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(private readonly options: ManusClientOptions) {
     this.baseUrl = (options.baseUrl ?? MANUS_API_BASE_URL).replace(TRAILING_SLASHES, '');
     this.fetch = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 60000;
+    this.transferTimeoutMs = options.transferTimeoutMs ?? 600000;
     this.sleep = options.sleep ?? wait;
   }
 
@@ -175,6 +179,36 @@ export class ManusClient {
 
   skillList(projectId?: string) {
     return this.get<ListSkillsResponse>('/v2/skill.list', { project_id: projectId });
+  }
+
+  /**
+   * PUT to the presigned `upload_url` of `file.upload`. The URL points at a storage host, so the
+   * request carries no API key and no content type (P0 T10: only the host is signed). A `Blob`
+   * from `fs.openAsBlob` streams from disk and sets the content length.
+   */
+  async uploadToUrl(uploadUrl: string, body: Blob): Promise<void> {
+    const res = await this.transfer(uploadUrl, { method: 'PUT', body });
+    if (!res.ok) {
+      throw new ManusApiError(`Upload to the presigned URL failed with HTTP ${res.status}`, { status: res.status, code: `http_${res.status}` });
+    }
+  }
+
+  /** GET a presigned artifact URL (signed for 48 hours), with no API key; the caller streams the body. */
+  async downloadFromUrl(url: string): Promise<Response> {
+    const res = await this.transfer(url, { method: 'GET' });
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new ManusApiError(`Download failed with HTTP ${res.status}`, { status: res.status, code: `http_${res.status}` });
+    }
+    return res;
+  }
+
+  private async transfer(url: string, init: { method: 'PUT' | 'GET', body?: Blob }): Promise<Response> {
+    try {
+      return await this.fetch(url, { ...init, signal: AbortSignal.timeout(this.transferTimeoutMs) });
+    } catch (error) {
+      throw new ManusApiError(extractErrorMessage(error) ?? 'transfer failed', { status: 0, code: 'network', cause: error });
+    }
   }
 
   private get<T>(endpoint: string, query?: Query, poll = false) {

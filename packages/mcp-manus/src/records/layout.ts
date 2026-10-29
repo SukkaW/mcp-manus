@@ -64,7 +64,8 @@ export const TASK_FILES = {
   report: 'report.md',
   result: 'result.json',
   transcript: 'transcript.md',
-  workspace: 'workspace'
+  workspace: 'workspace',
+  outputs: 'outputs'
 } as const;
 
 export function indexFile(paths: BridgePaths): string {

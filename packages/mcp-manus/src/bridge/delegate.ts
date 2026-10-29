@@ -3,9 +3,10 @@ import path from 'node:path';
 import { extractErrorMessage } from 'foxts/extract-error-message';
 import { appendArrayInPlace } from 'foxts/append-array-in-place';
 import { finalAssistantMessage, ManusApiError, outputAttachments, parseAgentProfile, pendingWaiting, structuredOutput } from 'manus-api';
-import type { CreateTaskRequest, ListMessagesResponse, ManusClient, Task, TaskEvent } from 'manus-api';
+import type { CreateTaskRequest, ListMessagesResponse, ManusClient, Message, Task, TaskEvent } from 'manus-api';
 import { resolveAgentProfile } from '../agent-profile';
 import { resolveDeviceId } from '../config/config';
+import { BridgeError } from '../errors';
 import type { BridgeConfig } from '../config/config';
 import type { BridgePaths } from '../config/paths';
 import { localIsoString, TASK_FILES } from '../records/layout';
@@ -16,22 +17,20 @@ import {
   withTaskLock, writeTaskOutputs, writeTaskRecord
 } from '../records/task-record';
 import type { TaskRecord, TaskTurn } from '../records/task-record';
+import { resolveAttachments, uploadAttachments, withFileParts, withLocalPaths } from './attachments';
+import type { ResolvedAttachment } from './attachments';
+import { autoDownload, downloadArtifacts, localPathOf, safeFileName } from './downloads';
+import type { DownloadRequest } from './downloads';
 import { buildEnvelopeSchema, MAX_RESULT_SCHEMA_DEPTH, parseEnvelope, schemaDepth } from './envelope';
 import type { Envelope } from './envelope';
-import type { ConfirmInput, DelegateInput, ReplyInput } from './params';
+import type { ConfirmInput, DelegateInput, DownloadInput, ReplyInput } from './params';
 import { isActive, waitForTask } from './poll';
 import type { WaitForTaskOptions } from './poll';
 import { capResult, nextHint } from './result';
 import type { BridgeResult, Pending } from './result';
 import { classifyWaiting, deriveStatus, latestErrorText } from './status';
 
-/** A problem the caller can fix by changing its arguments or its setup; becomes an `isError` tool result. */
-export class BridgeError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = 'BridgeError';
-  }
-}
+export { BridgeError };
 
 export interface BridgeContext {
   config: BridgeConfig,
@@ -64,6 +63,23 @@ const clock = (ctx: BridgeContext): number => (ctx.timers?.now ?? Date.now)();
 /** Every delegate, reply and confirm opens a turn; the async path hands out one MCP task handle per turn (design D2). */
 function newTurn(ctx: BridgeContext, n: number): TaskTurn {
   return { n, started_at: localIsoString(new Date(clock(ctx))), seen_running: false, cancelled_at: null };
+}
+
+function sleeper(ctx: BridgeContext): ((ms: number) => Promise<void>) | undefined {
+  const sleep = ctx.timers?.sleep;
+  return sleep && ((ms) => sleep(ms, undefined));
+}
+
+/** Sandbox tasks get the files as content parts, local tasks the paths in the text (design D5). */
+async function attachFiles(ctx: BridgeContext, target: 'local' | 'sandbox', prompt: string, files: readonly ResolvedAttachment[], record: TaskRecord): Promise<Message['content']> {
+  if (files.length === 0) return prompt;
+  if (target === 'local') {
+    appendArrayInPlace(record.attachments, files.map((file) => ({ path: file.path, file_id: null, bytes: file.bytes })));
+    return withLocalPaths(prompt, files);
+  }
+  const uploaded = await uploadAttachments(ctx.client, files, sleeper(ctx));
+  appendArrayInPlace(record.attachments, uploaded.map(({ path: filePath, file_id, bytes }) => ({ path: filePath, file_id, bytes })));
+  return withFileParts(prompt, uploaded);
 }
 
 function firstLine(text: string): string {
@@ -209,11 +225,10 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
     summary,
     result: envelope?.result ?? null,
     changed_files: envelope?.changed_files ?? [],
-    artifacts: outputAttachments(events).map((attachment) => ({
-      name: attachment.filename ?? attachment.path ?? 'attachment',
-      url: attachment.url ?? null,
-      local_path: null
-    })),
+    artifacts: outputAttachments(events).map((attachment, i) => {
+      const name = safeFileName(attachment, i);
+      return { name, url: attachment.url ?? null, local_path: localPathOf(dir, record.outputs, attachment, name) };
+    }),
     open_questions: envelope?.open_questions ?? [],
     pending: status === 'needs_input' || status === 'needs_confirmation' || status === 'needs_takeover' ? pending : null,
     notes,
@@ -228,7 +243,9 @@ interface SyncOptions {
   /** Pull `task.listMessages`; otherwise reuse the events on disk. */
   fetchEvents: boolean,
   full?: boolean,
-  extraNotes?: string[]
+  extraNotes?: string[],
+  /** `manus_download`: fetch these artifacts instead of the automatic set. */
+  download?: DownloadRequest
 }
 
 /** Refreshes the record from the API and writes the report files once the task is no longer running (design D14.6). */
@@ -243,8 +260,19 @@ export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: 
       ? await mergeNewEvents(dir, await fetchAllEvents(ctx.client, taskId))
       : await readRawEvents(dir);
 
+    const notes = options.extraNotes ? [...options.extraNotes] : [];
+    if (options.download) {
+      const fetched = await downloadArtifacts(ctx.client, dir, record, events, options.download);
+      record.outputs = fetched.outputs;
+      appendArrayInPlace(notes, fetched.notes);
+    } else if (!isActive(task) && record.target === 'sandbox') {
+      const fetched = await autoDownload(ctx.client, dir, record, events, ctx.config.limits.auto_download_max_mb);
+      record.outputs = fetched.outputs;
+      appendArrayInPlace(notes, fetched.notes);
+    }
+
     const built = buildResult(ctx, dir, record, task, events, options.full === true);
-    if (options.extraNotes) appendArrayInPlace(built.result.notes, options.extraNotes);
+    appendArrayInPlace(built.result.notes, notes);
 
     record.status = built.result.status;
     record.agent_profile.actual = built.result.agent_profile;
@@ -309,6 +337,7 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
     throw new BridgeError(`output_schema nests ${schemaDepth(input.output_schema)} levels; at most ${MAX_RESULT_SCHEMA_DEPTH} are allowed because the bridge wraps it in one more object.`);
   }
   const providedDirectory = input.working_directory === undefined ? null : await resolveDirectory(input.working_directory, 'working_directory');
+  const files = await resolveAttachments(input.attachments ?? []);
 
   const deviceId = target === 'local' ? resolveDeviceId(ctx.config, ctx.env) : null;
   if (target === 'local' && !deviceId) {
@@ -372,6 +401,7 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
   };
 
   try {
+    request.message.content = await attachFiles(ctx, target, input.prompt, files, record);
     const created = await ctx.client.taskCreate(request);
     record.task_id = created.task_id;
     record.task_url = created.task_url ?? null;
@@ -396,6 +426,12 @@ export async function createDelegation(ctx: BridgeContext, input: DelegateInput,
 
 export async function getTask(ctx: BridgeContext, taskId: string, detail: 'summary' | 'full'): Promise<BridgeResult> {
   return syncTask(ctx, await loadTask(ctx, taskId), { fetchEvents: true, full: detail === 'full' });
+}
+
+export async function downloadTask(ctx: BridgeContext, input: DownloadInput): Promise<BridgeResult> {
+  const loaded = await loadTask(ctx, input.task_id);
+  const destDir = input.dest_dir === undefined ? undefined : await resolveDirectory(input.dest_dir, 'dest_dir');
+  return syncTask(ctx, loaded, { fetchEvents: true, download: { names: input.names, destDir } });
 }
 
 export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[], mode: 'any' | 'all', controls: WaitControls): Promise<BridgeResult[]> {
@@ -431,6 +467,7 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
 export async function startReply(ctx: BridgeContext, input: ReplyInput): Promise<StartedTurn> {
   const loaded = await loadTask(ctx, input.task_id);
   const { record } = loaded;
+  const files = await resolveAttachments(input.attachments ?? []);
 
   let agentProfile: string | undefined;
   if (input.agent_profile !== undefined || input.effort !== undefined) {
@@ -446,7 +483,7 @@ export async function startReply(ctx: BridgeContext, input: ReplyInput): Promise
 
   await ctx.client.taskSendMessage({
     task_id: input.task_id,
-    message: { content: input.message },
+    message: { content: await attachFiles(ctx, record.target, input.message, files, record) },
     agent_profile: agentProfile,
     structured_output_schema: buildEnvelopeSchema(record.output_schema ?? undefined)
   });

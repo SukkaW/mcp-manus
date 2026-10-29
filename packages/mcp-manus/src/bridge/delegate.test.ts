@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'mocha';
@@ -7,7 +7,7 @@ import { ManusClient } from 'manus-api';
 import { DEFAULT_ENVELOPE, FakeManus, fakeTimers } from '../../test/fake-manus';
 import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
-import { BridgeError, createDelegation, getTask, replyToTask, SKIP_ACTION_MESSAGE, stopTask, confirmTask, waitForTasks } from './delegate';
+import { BridgeError, createDelegation, downloadTask, getTask, replyToTask, SKIP_ACTION_MESSAGE, stopTask, confirmTask, waitForTasks } from './delegate';
 import type { BridgeContext } from './delegate';
 import { TASK_FILES } from '../records/layout';
 
@@ -184,6 +184,53 @@ describe('bridge/delegate', () => {
     expect(full.status).toEqual('completed');
     expect(full.summary).toInclude('Done.');
     await rejects(getTask(ctx, 'UNKNOWN', 'summary'), 'No local record');
+  });
+
+  it('uploads attachments for sandbox tasks and lists their paths for local ones', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    const file = path.join(root, 'notes.txt');
+    await writeFile(file, 'hi');
+    const realFile = await realpath(file);
+
+    const sandbox = await createDelegation(ctx, { prompt: 'Read it', target: 'sandbox', attachments: [file] }, { waitSeconds: 600 });
+    const create = fake.requests.findLast((request) => request.pathname === '/v2/task.create')!;
+    expect((create.body!.message as { content: unknown }).content).toEqual([{ type: 'text', text: 'Read it' }, { type: 'file', file_id: 'file-1', filename: 'notes.txt' }]);
+    const record = JSON.parse(await readFile(path.join(sandbox.task_dir, TASK_FILES.record), 'utf8')) as { attachments: unknown };
+    expect(record.attachments).toEqual([{ path: realFile, file_id: 'file-1', bytes: 2 }]);
+
+    await createDelegation(ctx, { prompt: 'Read it', target: 'local', attachments: [file] }, { waitSeconds: 600 });
+    const local = fake.requests.findLast((request) => request.pathname === '/v2/task.create')!;
+    expect((local.body!.message as { content: unknown }).content).toEqual(`Read it\n\nAttached files on this Mac (read them from these paths):\n- ${realFile}`);
+    expect(fake.requests.filter((request) => request.pathname === '/v2/file.upload')).toHaveLength(1);
+
+    await rejects(createDelegation(ctx, { prompt: 'x', target: 'sandbox', attachments: ['relative.txt'] }, { waitSeconds: 0 }), 'attachments[0] must be an absolute path');
+  });
+
+  it('downloads sandbox artifacts into outputs/ and fetches the rest with manus_download', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    ctx.config.limits.auto_download_max_mb = 1;
+    const report = fake.artifact('report.md', '# Report');
+    const data = fake.artifact('data.bin', new Uint8Array(2 * 1024 * 1024));
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [report, data] };
+
+    const result = await createDelegation(ctx, { prompt: 'Make a report', target: 'sandbox' }, { waitSeconds: 600 });
+    expect(result.status).toEqual('completed');
+    expect(result.artifacts.map((artifact) => [artifact.name, artifact.local_path])).toEqual([
+      ['report.md', path.join(result.task_dir, 'outputs', 'report.md')],
+      ['data.bin', null]
+    ]);
+    expect(result.notes.some((note) => note.startsWith('data.bin was not downloaded'))).toEqual(true);
+    expect(await readFile(path.join(result.task_dir, TASK_FILES.report), 'utf8')).toInclude('report.md: ');
+
+    const dest = path.join(root, 'downloads');
+    await mkdir(dest);
+    const downloaded = await downloadTask(ctx, { task_id: result.task_id, dest_dir: dest, names: ['data.bin'] });
+    // dest_dir is resolved like working_directory, so the recorded path is the real one.
+    expect(downloaded.artifacts[1].local_path).toEqual(path.join(await realpath(dest), 'data.bin'));
+    expect((await stat(path.join(dest, 'data.bin'))).size).toEqual(2 * 1024 * 1024);
+    expect(downloaded.notes).toEqual([]);
   });
 
   it('caps the serialized result by shortening the summary', async () => {

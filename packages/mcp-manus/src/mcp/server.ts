@@ -3,9 +3,9 @@ import { McpServer } from '@modelcontextprotocol/server';
 import type { CallToolResult, ServerContext } from '@modelcontextprotocol/server';
 import { ManusApiError } from 'manus-api';
 import { z } from 'zod';
-import { BridgeError, catalog, confirmTask, createDelegation, getTask, replyToTask, startConfirm, startDelegation, startReply, stopTask, waitForTasks } from '../bridge/delegate';
+import { BridgeError, catalog, confirmTask, createDelegation, downloadTask, getTask, replyToTask, startConfirm, startDelegation, startReply, stopTask, waitForTasks } from '../bridge/delegate';
 import type { BridgeContext, StartedTurn, WaitControls } from '../bridge/delegate';
-import { confirmInputSchema, delegateInputSchema, getInputSchema, helpInputSchema, replyInputSchema, stopInputSchema, waitInputSchema } from '../bridge/params';
+import { confirmInputSchema, delegateInputSchema, downloadInputSchema, getInputSchema, helpInputSchema, replyInputSchema, stopInputSchema, waitInputSchema } from '../bridge/params';
 import { bridgeResultListSchema, bridgeResultSchema } from '../bridge/result';
 import { describeError } from '../errors';
 import type { ContextFactory, McpClientInfo } from './context';
@@ -135,6 +135,14 @@ export function createServer(deps: ServerDeps): McpServer {
     outputSchema: bridgeResultSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   }, (input, ctx) => run(ctx, (bridge) => stopTask(bridge, input.task_id)));
+
+  server.registerTool('manus_download', {
+    title: 'Download Manus artifacts',
+    description: 'Download the files a finished Manus task produced to this Mac. Sandbox tasks already get up to the configured budget downloaded into task_dir/outputs; use this for the rest, for another folder, or after a link expired. Returns the usual result with artifacts[].local_path filled in.',
+    inputSchema: downloadInputSchema,
+    outputSchema: bridgeResultSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
+  }, (input, ctx) => run(ctx, (bridge) => downloadTask(bridge, input)));
 
   server.registerTool('manus_help', {
     title: 'Manus catalog',

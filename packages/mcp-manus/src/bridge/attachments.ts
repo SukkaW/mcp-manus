@@ -1,0 +1,88 @@
+import { openAsBlob } from 'node:fs';
+import { realpath, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { wait } from 'foxts/wait';
+import type { ContentPart, ManusClient } from 'manus-api';
+import { BridgeError } from '../errors';
+import type { RecordedAttachment } from '../records/task-record';
+
+export interface ResolvedAttachment {
+  path: string,
+  bytes: number
+}
+
+/** Absolute paths of existing regular files, resolved like `working_directory` (design 6.4). */
+export async function resolveAttachments(paths: readonly string[]): Promise<ResolvedAttachment[]> {
+  const resolved: ResolvedAttachment[] = [];
+  for (let i = 0, len = paths.length; i < len; i++) {
+    const given = paths[i];
+    if (!path.isAbsolute(given)) throw new BridgeError(`attachments[${i}] must be an absolute path, got "${given}".`);
+    let real: string;
+    try {
+      // eslint-disable-next-line no-await-in-loop -- checked in order so the error names one path
+      real = await realpath(given);
+    } catch (error) {
+      throw new BridgeError(`attachments[${i}] does not exist: ${given}`, { cause: error });
+    }
+    // eslint-disable-next-line no-await-in-loop -- see above
+    const info = await stat(real);
+    if (!info.isFile()) throw new BridgeError(`attachments[${i}] is not a file: ${given}`);
+    resolved.push({ path: real, bytes: info.size });
+  }
+  return resolved;
+}
+
+export interface UploadedAttachment extends RecordedAttachment {
+  part: ContentPart
+}
+
+/** `file.detail` is read this many times, a second apart, before an upload counts as failed. */
+const READY_CHECKS = 3;
+const READY_DELAY_MS = 1000;
+
+type UploadClient = Pick<ManusClient, 'fileUpload' | 'uploadToUrl' | 'fileDetail'>;
+
+/**
+ * Uploads one file at a time right before the task call: the presigned URL lives 180 s and the
+ * file 48 h (P0 T10). Only a file reported `uploaded` is attached to the message.
+ */
+export async function uploadAttachments(client: UploadClient, files: readonly ResolvedAttachment[], sleep: (ms: number) => Promise<void> = wait): Promise<UploadedAttachment[]> {
+  const uploaded: UploadedAttachment[] = [];
+  for (let i = 0, len = files.length; i < len; i++) {
+    const file = files[i];
+    const filename = path.basename(file.path);
+    // eslint-disable-next-line no-await-in-loop -- one upload at a time
+    const created = await client.fileUpload(filename);
+    // eslint-disable-next-line no-await-in-loop -- see above
+    await client.uploadToUrl(created.upload_url, await openAsBlob(file.path));
+    // eslint-disable-next-line no-await-in-loop -- see above
+    await waitUntilUploaded(client, created.file.id, filename, sleep);
+    uploaded.push({ path: file.path, file_id: created.file.id, bytes: file.bytes, part: { type: 'file', file_id: created.file.id, filename } });
+  }
+  return uploaded;
+}
+
+async function waitUntilUploaded(client: Pick<ManusClient, 'fileDetail'>, fileId: string, filename: string, sleep: (ms: number) => Promise<void>): Promise<void> {
+  for (let check = 1; ; check++) {
+    // eslint-disable-next-line no-await-in-loop -- readiness poll
+    const { file } = await client.fileDetail(fileId);
+    if (file.status === 'uploaded') return;
+    if (file.status === 'error' || file.status === 'deleted' || check >= READY_CHECKS) {
+      throw new BridgeError(`Upload of ${filename} did not finish (status ${file.status ?? 'unknown'}${file.error_message ? `: ${file.error_message}` : ''}).`);
+    }
+    // eslint-disable-next-line no-await-in-loop -- readiness poll
+    await sleep(READY_DELAY_MS);
+  }
+}
+
+/** Sandbox messages carry the files as content parts (design D5). */
+export function withFileParts(prompt: string, uploaded: readonly UploadedAttachment[]): ContentPart[] {
+  const parts: ContentPart[] = [{ type: 'text', text: prompt }];
+  for (let i = 0, len = uploaded.length; i < len; i++) parts.push(uploaded[i].part);
+  return parts;
+}
+
+/** Local tasks read the files where they are; an upload would land outside the working directory (P0 T10b). */
+export function withLocalPaths(prompt: string, files: readonly ResolvedAttachment[]): string {
+  return `${prompt}\n\nAttached files on this Mac (read them from these paths):\n${files.map((file) => `- ${file.path}`).join('\n')}`;
+}

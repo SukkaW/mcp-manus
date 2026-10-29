@@ -20,7 +20,7 @@ export function renderReport(record: TaskRecord, result: BridgeResult, finalText
     `## Summary\n\n${result.summary}\n`,
     result.result ? `## Result\n\n\`\`\`json\n${JSON.stringify(result.result, null, 2)}\n\`\`\`\n` : '',
     `## Changed files\n\n${list(result.changed_files)}`,
-    `## Artifacts\n\n${list(result.artifacts.map((artifact) => (artifact.url ? `${artifact.name}: ${artifact.url}` : artifact.name)))}`,
+    `## Artifacts\n\n${list(result.artifacts.map((artifact) => (artifact.local_path ?? artifact.url ? `${artifact.name}: ${artifact.local_path ?? artifact.url}` : artifact.name)))}`,
     result.open_questions.length > 0 ? `## Open questions\n\n${list(result.open_questions)}` : '',
     result.pending ? `## Pending (${result.pending.kind})\n\n${result.pending.text}\n${result.pending.options.length > 0 ? `\n${list(result.pending.options)}` : ''}` : '',
     result.notes.length > 0 ? `## Notes\n\n${list(result.notes)}` : '',

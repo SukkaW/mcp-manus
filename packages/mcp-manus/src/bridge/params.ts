@@ -8,6 +8,7 @@ const agentProfile = z.enum(AGENT_PROFILES).optional().describe('lite for simple
 const effort = z.enum(AGENT_EFFORTS).optional().describe('Thinking effort, only with agent_profile max (passing effort alone implies max). medium < high < extra (Manus default) < ultra (slowest, most credits).');
 const waitSeconds = z.number().int().min(0).max(1800).optional().describe('How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.');
 const taskId = z.string().min(1).describe('The task_id returned by manus_delegate.');
+const attachments = z.array(z.string()).max(20).optional().describe('Absolute paths of files on this Mac to give Manus. sandbox: uploaded to the task (Manus keeps them 48 hours). local: Manus reads them from these paths.');
 
 export const delegateInputSchema = z.object({
   prompt: z.string().min(1).describe('Self-contained task description: goal, constraints, acceptance criteria and the expected output. Manus does not see this conversation.'),
@@ -18,6 +19,7 @@ export const delegateInputSchema = z.object({
   agent_profile: agentProfile,
   effort,
   output_schema: z.record(z.string(), z.unknown()).optional().describe(`JSON Schema for the structured result returned in result. Manus subset: root type object, every property listed in required, additionalProperties false, nullable fields via type arrays such as ["string", "null"], no pattern/min/max keywords, at most ${MAX_RESULT_SCHEMA_DEPTH} nesting levels.`),
+  attachments,
   connectors: z.array(z.string()).optional().describe('Connector IDs to enable, from manus_help topic=catalog.'),
   enable_skills: z.array(z.string()).optional().describe('Skill IDs Manus may use, from manus_help topic=catalog.'),
   force_skills: z.array(z.string()).optional().describe('Skill IDs Manus must use.'),
@@ -44,6 +46,7 @@ export type GetInput = z.infer<typeof getInputSchema>;
 export const replyInputSchema = z.object({
   task_id: taskId,
   message: z.string().min(1).describe('Your answer to the pending question, or a follow-up instruction for the same task.'),
+  attachments,
   agent_profile: agentProfile,
   effort,
   wait_seconds: waitSeconds
@@ -61,6 +64,13 @@ export type ConfirmInput = z.infer<typeof confirmInputSchema>;
 
 export const stopInputSchema = z.object({ task_id: taskId });
 export type StopInput = z.infer<typeof stopInputSchema>;
+
+export const downloadInputSchema = z.object({
+  task_id: taskId,
+  dest_dir: z.string().optional().describe('Absolute path of an existing directory to download into. Default: outputs/ inside task_dir.'),
+  names: z.array(z.string().min(1)).min(1).optional().describe('Which artifacts, by artifacts[].name. Default: all of them.')
+});
+export type DownloadInput = z.infer<typeof downloadInputSchema>;
 
 export const helpInputSchema = z.object({
   topic: z.enum(['catalog']).describe('catalog: the connectors, skills, agent profiles and defaults available to manus_delegate.')

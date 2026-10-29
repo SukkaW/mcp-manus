@@ -21,6 +21,27 @@ export interface TaskTurn {
   cancelled_at: string | null
 }
 
+/** An input file given to the task: uploaded for sandbox tasks, referenced by path for local ones (design D5). */
+export interface RecordedAttachment {
+  path: string,
+  file_id: string | null,
+  bytes: number
+}
+
+export interface RecordedOutput {
+  name: string,
+  /** Relative to the task directory when inside it (`outputs/<name>`), else absolute. */
+  local_path: string,
+  bytes: number,
+  file_uid: string | null
+}
+
+/** Artifacts fetched so far, so later syncs leave them alone (design D5). */
+export interface TaskOutputsRecord {
+  files: RecordedOutput[],
+  skipped: Array<{ name: string, reason: string }>
+}
+
 /** `task.json` (design D14.4). Paths inside the task directory are relative, external ones absolute. */
 export interface TaskRecord {
   layout_version: number,
@@ -38,6 +59,8 @@ export interface TaskRecord {
   effort: { requested: AgentEffort | null, actual: AgentEffort | null },
   /** The caller's `output_schema`, re-sent with every follow-up turn (design D9). */
   output_schema: Record<string, unknown> | null,
+  attachments: RecordedAttachment[],
+  outputs: TaskOutputsRecord | null,
   turn: TaskTurn | null,
   status: TaskRecordStatus,
   last_synced_at: string | null,
@@ -75,12 +98,14 @@ export async function createTaskDirectory(paths: BridgePaths, client: ClientName
   throw new Error(`Could not allocate a task directory under ${monthDir}`);
 }
 
-export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'turn' | 'status' | 'last_synced_at' | 'event_cursor' | 'error'>): TaskRecord {
+export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'attachments' | 'outputs' | 'turn' | 'status' | 'last_synced_at' | 'event_cursor' | 'error'>): TaskRecord {
   return {
     layout_version: LAYOUT_VERSION,
     ...init,
     task_id: null,
     task_url: null,
+    attachments: [],
+    outputs: null,
     turn: null,
     status: 'creating',
     last_synced_at: null,
@@ -98,8 +123,12 @@ export function writeTaskRecord(dir: string, record: TaskRecord): Promise<void> 
   return writeFile(path.join(dir, TASK_FILES.record), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
 }
 
+type StoredRecord = Omit<TaskRecord, 'attachments' | 'outputs' | 'turn'> & Partial<Pick<TaskRecord, 'attachments' | 'outputs' | 'turn'>>;
+
+/** Records written before the async path and downloads existed lack the three newer fields. */
 export async function readTaskRecord(dir: string): Promise<TaskRecord> {
-  return JSON.parse(await readFile(path.join(dir, TASK_FILES.record), 'utf8')) as TaskRecord;
+  const stored = JSON.parse(await readFile(path.join(dir, TASK_FILES.record), 'utf8')) as StoredRecord;
+  return { ...stored, attachments: stored.attachments ?? [], outputs: stored.outputs ?? null, turn: stored.turn ?? null };
 }
 
 export async function readRawEvents(dir: string): Promise<TaskEvent[]> {

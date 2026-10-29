@@ -1,5 +1,5 @@
 import { appendArrayInPlace } from 'foxts/append-array-in-place';
-import type { Task, TaskEvent, TaskStatus } from 'manus-api';
+import type { Artifact, FileStatus, Task, TaskAttachment, TaskEvent, TaskStatus } from 'manus-api';
 
 export interface FakeTaskState {
   task: Task,
@@ -8,8 +8,23 @@ export interface FakeTaskState {
   statusScript: TaskStatus[],
   detailCalls: number,
   finished: boolean,
-  finish: { envelope: Record<string, unknown> | null, text: string }
+  finish: FakeFinish
 }
+
+export interface FakeFinish {
+  envelope: Record<string, unknown> | null,
+  text: string,
+  /** Output files of the final answer, from `artifact()`. */
+  attachments?: TaskAttachment[]
+}
+
+interface StoredBody {
+  body: Uint8Array,
+  withLength: boolean,
+  refuse: boolean
+}
+
+export const FAKE_STORAGE = 'https://fake-storage.test';
 
 export interface RecordedRequest {
   method: string,
@@ -29,27 +44,73 @@ export class FakeManus {
   /** Status script applied to the next created task. */
   nextScript: TaskStatus[] = ['running', 'stopped'];
   /** Final message and envelope of the next created task. */
-  nextFinish: { envelope: Record<string, unknown> | null, text: string } | undefined;
+  nextFinish: FakeFinish | undefined;
   /** HTTP status the next `task.detail` call fails with. */
   nextDetailError: number | undefined;
+  /** How many `file.detail` calls report `pending` before `uploaded`. */
+  pendingDetailChecks = 0;
+  /** Entries returned by `artifact.list`. */
+  artifacts: Artifact[] = [];
+  readonly uploads = new Map<string, { filename: string, bytes: number, status: FileStatus }>();
+  private readonly storage = new Map<string, StoredBody>();
   private counter = 0;
   private eventCounter = 0;
+  private artifactCounter = 0;
 
-  readonly fetch: typeof globalThis.fetch = (input, init) => {
+  readonly fetch: typeof globalThis.fetch = async (input, init) => {
     const url = input instanceof URL ? input : new URL(typeof input === 'string' ? input : input.url);
     const method = init?.method ?? 'GET';
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
     this.requests.push({ method, pathname: url.pathname, query: Object.fromEntries(url.searchParams), body });
-    return Promise.resolve(this.route(url.pathname, Object.fromEntries(url.searchParams), body));
+    if (url.origin === FAKE_STORAGE) return this.storageRoute(method, url.pathname, init?.body);
+    return this.route(url.pathname, Object.fromEntries(url.searchParams), body);
   };
+
+  /** An output file of a final answer, served from the fake storage host. */
+  artifact(filename: string, body: string | Uint8Array, options: { withLength?: boolean, url?: boolean } = {}): TaskAttachment {
+    this.artifactCounter++;
+    const pathname = `/artifacts/${this.artifactCounter}/${filename}`;
+    this.storage.set(pathname, { body: typeof body === 'string' ? new TextEncoder().encode(body) : body, withLength: options.withLength ?? true, refuse: false });
+    return {
+      type: 'file',
+      filename,
+      content_type: 'text/plain',
+      file_uid: `uid-${this.artifactCounter}`,
+      path: `/home/ubuntu/${filename}`,
+      ...(options.url ?? true) && { url: `${FAKE_STORAGE}${pathname}` }
+    };
+  }
+
+  /** Makes the storage host answer 403 for this URL, like an expired signed link. */
+  refuse(url: string): void {
+    const entry = this.storage.get(new URL(url).pathname);
+    if (!entry) throw new Error(`fake storage has no ${url}`);
+    entry.refuse = true;
+  }
+
+  private async storageRoute(method: string, pathname: string, body: unknown): Promise<Response> {
+    if (method === 'PUT' && pathname.startsWith('/upload/')) {
+      const fileId = pathname.slice('/upload/'.length);
+      const upload = this.uploads.get(fileId);
+      if (!upload) return new Response('no such upload', { status: 404 });
+      if (!(body instanceof Blob)) return new Response('expected a Blob body', { status: 400 });
+      upload.bytes = (await body.arrayBuffer()).byteLength;
+      upload.status = 'uploaded';
+      return new Response(null, { status: 200 });
+    }
+    const entry = this.storage.get(pathname);
+    if (!entry) return new Response('not found', { status: 404 });
+    if (entry.refuse) return new Response('expired', { status: 403 });
+    return new Response(entry.body, { status: 200, headers: entry.withLength ? { 'content-length': String(entry.body.byteLength) } : {} });
+  }
 
   event<T extends TaskEvent['type']>(type: T, payload: Omit<Extract<TaskEvent, { type: T }>, 'id' | 'type' | 'timestamp'> = {} as never): TaskEvent {
     this.eventCounter++;
     return { id: `evt${this.eventCounter}`, timestamp: String(1_793_260_000_000 + this.eventCounter * 1000), type, ...payload } as TaskEvent;
   }
 
-  finishWith(taskId: string, envelope: Record<string, unknown> | null, text = 'Done.'): void {
-    this.state(taskId).finish = { envelope, text };
+  finishWith(taskId: string, envelope: Record<string, unknown> | null, text = 'Done.', attachments?: TaskAttachment[]): void {
+    this.state(taskId).finish = { envelope, text, attachments };
   }
 
   script(taskId: string, statuses: TaskStatus[]): void {
@@ -79,6 +140,24 @@ export class FakeManus {
         return json(200, { ok: true, data: [{ id: 'skill-1', name: 'Research', owner_type: 'official' }] });
       case '/v2/task.create':
         return this.createTask(body ?? {});
+      case '/v2/file.upload': {
+        const id = `file-${this.uploads.size + 1}`;
+        const filename = typeof body?.filename === 'string' ? body.filename : 'upload';
+        this.uploads.set(id, { filename, bytes: 0, status: 'pending' });
+        return json(200, { ok: true, file: { id, status: 'pending', filename }, upload_url: `${FAKE_STORAGE}/upload/${id}`, upload_expires_at: '1793260180' });
+      }
+      case '/v2/file.detail': {
+        const upload = this.uploads.get(query.file_id);
+        if (!upload) return notFound();
+        let status: FileStatus = upload.status;
+        if (status === 'uploaded' && this.pendingDetailChecks > 0) {
+          this.pendingDetailChecks--;
+          status = 'pending';
+        }
+        return json(200, { ok: true, file: { id: query.file_id, filename: upload.filename, status, bytes: String(upload.bytes) } });
+      }
+      case '/v2/artifact.list':
+        return json(200, { ok: true, data: this.artifacts, has_more: false });
       case '/v2/task.detail':
         return this.detail(query.task_id);
       case '/v2/task.listMessages': {
@@ -159,7 +238,7 @@ export class FakeManus {
     if (status === 'stopped' && !state.finished) {
       state.finished = true;
       const finishEvents = [
-        this.event('assistant_message', { assistant_message: { content: state.finish.text, delivery_kind: 'result' } }),
+        this.event('assistant_message', { assistant_message: { content: state.finish.text, delivery_kind: 'result', attachments: state.finish.attachments } }),
         this.event('status_update', { status_update: { agent_status: 'stopped', brief: 'Manus finished working' } })
       ];
       if (state.finish.envelope) {
