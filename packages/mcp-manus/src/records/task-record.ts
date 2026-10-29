@@ -11,6 +11,16 @@ import type { ClientName } from './layout';
 
 export type TaskRecordStatus = 'creating' | 'create_failed' | BridgeStatus;
 
+/** One MCP task handle per turn (design D2): delegate, reply and confirm each start a turn. */
+export interface TaskTurn {
+  n: number,
+  /** When the turn's API call returned; the async path's stale-status grace runs from here. */
+  started_at: string,
+  /** `task.detail` has reported running in this turn, so a later non-running status is final. */
+  seen_running: boolean,
+  cancelled_at: string | null
+}
+
 /** `task.json` (design D14.4). Paths inside the task directory are relative, external ones absolute. */
 export interface TaskRecord {
   layout_version: number,
@@ -28,6 +38,7 @@ export interface TaskRecord {
   effort: { requested: AgentEffort | null, actual: AgentEffort | null },
   /** The caller's `output_schema`, re-sent with every follow-up turn (design D9). */
   output_schema: Record<string, unknown> | null,
+  turn: TaskTurn | null,
   status: TaskRecordStatus,
   last_synced_at: string | null,
   /** ID of the newest event in `.raw/messages.jsonl`. */
@@ -64,17 +75,23 @@ export async function createTaskDirectory(paths: BridgePaths, client: ClientName
   throw new Error(`Could not allocate a task directory under ${monthDir}`);
 }
 
-export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'status' | 'last_synced_at' | 'event_cursor' | 'error'>): TaskRecord {
+export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'turn' | 'status' | 'last_synced_at' | 'event_cursor' | 'error'>): TaskRecord {
   return {
     layout_version: LAYOUT_VERSION,
     ...init,
     task_id: null,
     task_url: null,
+    turn: null,
     status: 'creating',
     last_synced_at: null,
     event_cursor: null,
     error: null
   };
+}
+
+/** Records written before the async path existed count as a first turn that already ran. */
+export function currentTurn(record: TaskRecord): TaskTurn {
+  return record.turn ?? { n: 1, started_at: record.created_at, seen_running: true, cancelled_at: null };
 }
 
 export function writeTaskRecord(dir: string, record: TaskRecord): Promise<void> {

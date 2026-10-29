@@ -12,10 +12,10 @@ import { localIsoString, TASK_FILES } from '../records/layout';
 import type { ClientName } from '../records/layout';
 import { renderReport, renderTranscript } from '../records/render';
 import {
-  appendIndex, createTaskDirectory, findTaskDir, mergeNewEvents, newTaskRecord, readRawEvents, readTaskRecord,
+  appendIndex, createTaskDirectory, currentTurn, findTaskDir, mergeNewEvents, newTaskRecord, readRawEvents, readTaskRecord,
   withTaskLock, writeTaskOutputs, writeTaskRecord
 } from '../records/task-record';
-import type { TaskRecord } from '../records/task-record';
+import type { TaskRecord, TaskTurn } from '../records/task-record';
 import { buildEnvelopeSchema, MAX_RESULT_SCHEMA_DEPTH, parseEnvelope, schemaDepth } from './envelope';
 import type { Envelope } from './envelope';
 import type { ConfirmInput, DelegateInput, ReplyInput } from './params';
@@ -59,6 +59,13 @@ const STOP_WAIT_SECONDS = 30;
 const LIST_PAGE_SIZE = 100;
 const FIRST_LINE = /^[^\n]*/;
 
+const clock = (ctx: BridgeContext): number => (ctx.timers?.now ?? Date.now)();
+
+/** Every delegate, reply and confirm opens a turn; the async path hands out one MCP task handle per turn (design D2). */
+function newTurn(ctx: BridgeContext, n: number): TaskTurn {
+  return { n, started_at: localIsoString(new Date(clock(ctx))), seen_running: false, cancelled_at: null };
+}
+
 function firstLine(text: string): string {
   return (FIRST_LINE.exec(text)?.[0] ?? '').trim() || 'Untitled task';
 }
@@ -92,19 +99,26 @@ async function fetchAllEvents(client: ManusClient, taskId: string): Promise<Task
   }
 }
 
-interface LoadedTask {
+export interface LoadedTask {
   dir: string,
   record: TaskRecord
 }
 
-async function loadTask(ctx: BridgeContext, taskId: string): Promise<LoadedTask> {
+/** A turn opened by delegate, reply or confirm. */
+export interface StartedTurn {
+  loaded: LoadedTask,
+  /** Set when nothing new started, so there is nothing to wait for. */
+  settled?: BridgeResult
+}
+
+export async function loadTask(ctx: BridgeContext, taskId: string): Promise<LoadedTask> {
   const dir = await findTaskDir(ctx.paths, taskId);
   if (!dir) throw new BridgeError(`No local record for task ${taskId}. Only tasks created through manus_delegate can be used here.`);
   return { dir, record: await readTaskRecord(dir) };
 }
 
 /** A real waiting state comes with a `status_update` event; `task.detail` alone also says `waiting` for a moment before `stopped`. */
-async function waitingConfirmed(ctx: BridgeContext, taskId: string): Promise<boolean> {
+export async function waitingConfirmed(ctx: BridgeContext, taskId: string): Promise<boolean> {
   return pendingWaiting(await fetchAllEvents(ctx.client, taskId)) !== undefined;
 }
 
@@ -218,7 +232,7 @@ interface SyncOptions {
 }
 
 /** Refreshes the record from the API and writes the report files once the task is no longer running (design D14.6). */
-async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: SyncOptions): Promise<BridgeResult> {
+export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: SyncOptions): Promise<BridgeResult> {
   const { dir, record } = loaded;
   const taskId = record.task_id;
   if (!taskId) throw new BridgeError(`Task record ${record.short_id} has no task_id (status ${record.status}).`);
@@ -262,7 +276,7 @@ async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: Wait
       ...ctx.timers,
       client: ctx.client,
       taskId,
-      deadline: (ctx.timers?.now ?? Date.now)() + options.waitSeconds * 1000,
+      deadline: clock(ctx) + options.waitSeconds * 1000,
       requireRunningFirst: options.requireRunningFirst,
       confirmWaiting: () => waitingConfirmed(ctx, taskId),
       signal: options.signal,
@@ -282,7 +296,8 @@ function describeCreateFailure(error: unknown, target: 'local' | 'sandbox'): Bri
   return new BridgeError(extractErrorMessage(error, false) ?? 'task.create failed', { cause: error });
 }
 
-export async function createDelegation(ctx: BridgeContext, input: DelegateInput, controls: WaitControls): Promise<BridgeResult> {
+/** Creates the task and its local record without waiting for it. */
+export async function startDelegation(ctx: BridgeContext, input: DelegateInput): Promise<StartedTurn> {
   if ((input.isolation ?? ctx.config.defaults.isolation) === 'worktree') {
     throw new BridgeError('isolation=worktree is not available in this version; use shared.');
   }
@@ -361,6 +376,7 @@ export async function createDelegation(ctx: BridgeContext, input: DelegateInput,
     record.task_id = created.task_id;
     record.task_url = created.task_url ?? null;
     record.status = 'running';
+    record.turn = newTurn(ctx, 1);
   } catch (error) {
     record.status = 'create_failed';
     record.error = extractErrorMessage(error, false) ?? 'task.create failed';
@@ -370,7 +386,12 @@ export async function createDelegation(ctx: BridgeContext, input: DelegateInput,
   await writeTaskRecord(taskDir.dir, record);
   await appendIndex(ctx.paths, { task_id: record.task_id, dir: path.relative(ctx.paths.root, taskDir.dir), created_at: record.created_at });
 
-  return waitAndSync(ctx, { dir: taskDir.dir, record }, { ...controls, requireRunningFirst: false });
+  return { loaded: { dir: taskDir.dir, record } };
+}
+
+export async function createDelegation(ctx: BridgeContext, input: DelegateInput, controls: WaitControls): Promise<BridgeResult> {
+  const started = await startDelegation(ctx, input);
+  return waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: false });
 }
 
 export async function getTask(ctx: BridgeContext, taskId: string, detail: 'summary' | 'full'): Promise<BridgeResult> {
@@ -382,7 +403,7 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
   const stopOthers = new AbortController();
   const onAbort = () => stopOthers.abort(controls.signal?.reason);
   controls.signal?.addEventListener('abort', onAbort, { once: true });
-  const deadline = (ctx.timers?.now ?? Date.now)() + controls.waitSeconds * 1000;
+  const deadline = clock(ctx) + controls.waitSeconds * 1000;
 
   try {
     const outcomes = await Promise.all(loaded.map(async (entry) => {
@@ -407,7 +428,7 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
   }
 }
 
-export async function replyToTask(ctx: BridgeContext, input: ReplyInput, controls: WaitControls): Promise<BridgeResult> {
+export async function startReply(ctx: BridgeContext, input: ReplyInput): Promise<StartedTurn> {
   const loaded = await loadTask(ctx, input.task_id);
   const { record } = loaded;
 
@@ -430,21 +451,28 @@ export async function replyToTask(ctx: BridgeContext, input: ReplyInput, control
     structured_output_schema: buildEnvelopeSchema(record.output_schema ?? undefined)
   });
   record.status = 'running';
+  record.turn = newTurn(ctx, currentTurn(record).n + 1);
   await writeTaskRecord(loaded.dir, record);
 
-  return waitAndSync(ctx, loaded, { ...controls, requireRunningFirst: true });
+  return { loaded };
 }
 
-export async function confirmTask(ctx: BridgeContext, input: ConfirmInput, controls: WaitControls): Promise<BridgeResult> {
+export async function replyToTask(ctx: BridgeContext, input: ReplyInput, controls: WaitControls): Promise<BridgeResult> {
+  const started = await startReply(ctx, input);
+  return waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: true });
+}
+
+export async function startConfirm(ctx: BridgeContext, input: ConfirmInput): Promise<StartedTurn> {
   const loaded = await loadTask(ctx, input.task_id);
 
   if (input.decision === 'approve') {
     const response = await ctx.client.taskConfirmAction({ task_id: input.task_id, event_id: input.event_id, input: input.input });
     if (response.confirmed === false) {
-      return syncTask(ctx, loaded, {
+      const settled = await syncTask(ctx, loaded, {
         fetchEvents: true,
         extraNotes: ['Manus did not consume the confirmation input; the action is still pending. Check pending.input_schema and try again, or reject.']
       });
+      return { loaded, settled };
     }
   } else {
     await ctx.client.taskSendMessage({
@@ -454,9 +482,15 @@ export async function confirmTask(ctx: BridgeContext, input: ConfirmInput, contr
     });
   }
   loaded.record.status = 'running';
+  loaded.record.turn = newTurn(ctx, currentTurn(loaded.record).n + 1);
   await writeTaskRecord(loaded.dir, loaded.record);
 
-  return waitAndSync(ctx, loaded, { ...controls, requireRunningFirst: true });
+  return { loaded };
+}
+
+export async function confirmTask(ctx: BridgeContext, input: ConfirmInput, controls: WaitControls): Promise<BridgeResult> {
+  const started = await startConfirm(ctx, input);
+  return started.settled ?? waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: true });
 }
 
 export async function stopTask(ctx: BridgeContext, taskId: string): Promise<BridgeResult> {

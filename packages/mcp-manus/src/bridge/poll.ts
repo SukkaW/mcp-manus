@@ -7,9 +7,9 @@ const FAST_INTERVAL_MS = 5000;
 const FAST_PHASE_MS = 60000;
 const SLOW_INTERVAL_MS = 10000;
 /** After `task.sendMessage` the API keeps reporting the old `stopped` for a few seconds (P0 T11). */
-const STALE_TERMINAL_GRACE_MS = 90000;
+export const STALE_TERMINAL_GRACE_MS = 90000;
 /** `not_found` right after `task.create` is transient (prior art). */
-const NOT_FOUND_GRACE_MS = 30000;
+export const NOT_FOUND_GRACE_MS = 30000;
 const PROGRESS_EVERY_MS = 20000;
 
 export interface WaitForTaskOptions {
@@ -46,6 +46,11 @@ export function isActive(task: Task): boolean {
   return task.status === 'running' || (task.status === 'stopped' && task.has_running_background_jobs === true);
 }
 
+/** A stale `stopped` (after sendMessage) or `waiting` (after confirmAction) only counts once running was seen, or after the grace period. */
+export function trustsTerminal(task: Task, seenRunning: boolean, elapsedMs: number): boolean {
+  return seenRunning || task.status === 'error' || elapsedMs >= STALE_TERMINAL_GRACE_MS;
+}
+
 export async function waitForTask(options: WaitForTaskOptions): Promise<WaitOutcome> {
   const now = options.now ?? Date.now;
   const sleep = options.sleep ?? waitWithAbort;
@@ -69,8 +74,7 @@ export async function waitForTask(options: WaitForTaskOptions): Promise<WaitOutc
     if (task) {
       if (task.status === 'running') seenRunning = true;
       if (!isActive(task)) {
-        // A stale `stopped` (after sendMessage) or `waiting` (after confirmAction) only counts once running was seen.
-        let trustworthy = seenRunning || task.status === 'error' || now() - startedAt >= STALE_TERMINAL_GRACE_MS;
+        let trustworthy = trustsTerminal(task, seenRunning, now() - startedAt);
         if (trustworthy && task.status === 'waiting' && options.confirmWaiting) {
           waitingSince ??= now();
           // eslint-disable-next-line no-await-in-loop -- polling loop

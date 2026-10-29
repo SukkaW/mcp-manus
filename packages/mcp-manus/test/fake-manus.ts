@@ -30,6 +30,8 @@ export class FakeManus {
   nextScript: TaskStatus[] = ['running', 'stopped'];
   /** Final message and envelope of the next created task. */
   nextFinish: { envelope: Record<string, unknown> | null, text: string } | undefined;
+  /** HTTP status the next `task.detail` call fails with. */
+  nextDetailError: number | undefined;
   private counter = 0;
   private eventCounter = 0;
 
@@ -144,6 +146,11 @@ export class FakeManus {
   }
 
   private detail(taskId: string | undefined): Response {
+    if (this.nextDetailError !== undefined) {
+      const status = this.nextDetailError;
+      this.nextDetailError = undefined;
+      return json(status, { ok: false, error: { code: 'internal', message: 'injected failure' }, request_id: 'req' });
+    }
     const state = taskId ? this.tasks.get(taskId) : undefined;
     if (!state) return notFound();
     const status = state.statusScript[Math.min(state.detailCalls, state.statusScript.length - 1)];

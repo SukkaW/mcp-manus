@@ -3,12 +3,13 @@ import { McpServer } from '@modelcontextprotocol/server';
 import type { CallToolResult, ServerContext } from '@modelcontextprotocol/server';
 import { ManusApiError } from 'manus-api';
 import { z } from 'zod';
-import { BridgeError, catalog, confirmTask, createDelegation, getTask, replyToTask, stopTask, waitForTasks } from '../bridge/delegate';
-import type { BridgeContext, WaitControls } from '../bridge/delegate';
+import { BridgeError, catalog, confirmTask, createDelegation, getTask, replyToTask, startConfirm, startDelegation, startReply, stopTask, waitForTasks } from '../bridge/delegate';
+import type { BridgeContext, StartedTurn, WaitControls } from '../bridge/delegate';
 import { confirmInputSchema, delegateInputSchema, getInputSchema, helpInputSchema, replyInputSchema, stopInputSchema, waitInputSchema } from '../bridge/params';
 import { bridgeResultListSchema, bridgeResultSchema } from '../bridge/result';
 import { describeError } from '../errors';
 import type { ContextFactory, McpClientInfo } from './context';
+import { clientWantsTask, registerTaskHandlers, taskHandle, toolResultOf } from './tasks';
 
 export const SERVER_NAME = 'mcp-manus';
 export const SERVER_VERSION = '0.0.0';
@@ -66,7 +67,17 @@ export function createServer(deps: ServerDeps): McpServer {
     try {
       const bridge = await bridgeContext(ctx);
       const value = await fn(bridge, { signal: ctx.mcpReq.signal, onProgress: progressReporter(ctx) });
-      return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }], structuredContent: value };
+      return toolResultOf(value);
+    } catch (error) {
+      return { content: [{ type: 'text', text: toolError(error) }], isError: true };
+    }
+  };
+
+  /** The async path (design D3): open the turn, answer with a task handle, and let the client poll `tasks/get`. */
+  const runTask = async (ctx: ServerContext, start: (bridge: BridgeContext) => Promise<StartedTurn>): Promise<CallToolResult> => {
+    try {
+      const started = await start(await bridgeContext(ctx));
+      return started.settled ? toolResultOf(started.settled) : taskHandle(started.loaded.record);
     } catch (error) {
       return { content: [{ type: 'text', text: toolError(error) }], isError: true };
     }
@@ -74,11 +85,12 @@ export function createServer(deps: ServerDeps): McpServer {
 
   server.registerTool('manus_delegate', {
     title: 'Delegate a task to Manus',
-    description: 'Start a Manus task and wait for the result, like handing work to a subagent. Use it for work that needs this Mac\'s desktop apps or logins (target=local), long research, document or site generation, or Manus connectors; not for small edits or quick lookups. Write a self-contained prompt. Returns status, summary, result (when output_schema was given), changed_files, artifacts, pending question and the next step. If the wait runs out, the task keeps running: continue with manus_wait or manus_get.',
+    description: 'Start a Manus task and wait for the result, like handing work to a subagent. Use it for work that needs this Mac\'s desktop apps or logins (target=local), long research, document or site generation, or Manus connectors; not for small edits or quick lookups. Write a self-contained prompt. Returns status, summary, result (when output_schema was given), changed_files, artifacts, pending question and the next step. If the wait runs out, the task keeps running: continue with manus_wait or manus_get. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles.',
     inputSchema: delegateInputSchema,
-    outputSchema: bridgeResultSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
-  }, (input, ctx) => run(ctx, (bridge, controls) => createDelegation(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })));
+  }, (input, ctx) => (clientWantsTask(ctx)
+    ? runTask(ctx, (bridge) => startDelegation(bridge, input))
+    : run(ctx, (bridge, controls) => createDelegation(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
 
   server.registerTool('manus_wait', {
     title: 'Wait for Manus tasks',
@@ -100,19 +112,21 @@ export function createServer(deps: ServerDeps): McpServer {
 
   server.registerTool('manus_reply', {
     title: 'Reply to Manus',
-    description: 'Answer a pending question (status needs_input) or send a follow-up instruction to the same Manus task, then wait like manus_delegate. Relay questions with requires_human=true to the human before answering.',
+    description: 'Answer a pending question (status needs_input) or send a follow-up instruction to the same Manus task, then wait like manus_delegate. Relay questions with requires_human=true to the human before answering. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles.',
     inputSchema: replyInputSchema,
-    outputSchema: bridgeResultSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
-  }, (input, ctx) => run(ctx, (bridge, controls) => replyToTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })));
+  }, (input, ctx) => (clientWantsTask(ctx)
+    ? runTask(ctx, (bridge) => startReply(bridge, input))
+    : run(ctx, (bridge, controls) => replyToTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
 
   server.registerTool('manus_confirm', {
     title: 'Confirm a Manus action',
-    description: 'Approve or reject an action Manus is waiting on (status needs_confirmation), such as sending an email or running a command. Always show the pending action to the human first. Then waits like manus_delegate.',
+    description: 'Approve or reject an action Manus is waiting on (status needs_confirmation), such as sending an email or running a command. Always show the pending action to the human first. Then waits like manus_delegate. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles.',
     inputSchema: confirmInputSchema,
-    outputSchema: bridgeResultSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
-  }, (input, ctx) => run(ctx, (bridge, controls) => confirmTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })));
+  }, (input, ctx) => (clientWantsTask(ctx)
+    ? runTask(ctx, (bridge) => startConfirm(bridge, input))
+    : run(ctx, (bridge, controls) => confirmTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
 
   server.registerTool('manus_stop', {
     title: 'Stop a Manus task',
@@ -140,6 +154,7 @@ export function createServer(deps: ServerDeps): McpServer {
     return { ...result, agent_profiles: [...result.agent_profiles], efforts: [...result.efforts] };
   }));
 
+  registerTaskHandlers(server, bridgeContext);
   return server;
 }
 
