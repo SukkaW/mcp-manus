@@ -158,7 +158,7 @@ export function createServer(deps: ServerDeps): McpServer {
     inputSchema: deleteInputSchema,
     outputSchema: z.object({ task_id: z.string(), deleted: z.boolean(), already_gone: z.boolean(), task_dir: z.string() }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }
-  }, (input, ctx) => run('manus_delete', ctx, (bridge) => deleteTask(bridge, input.task_id)));
+  }, (input, ctx) => run('manus_delete', ctx, async (bridge) => ({ ...await deleteTask(bridge, input.task_id) })));
 
   server.registerTool('manus_download', {
     title: 'Download Manus artifacts',
