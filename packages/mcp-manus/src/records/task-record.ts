@@ -26,8 +26,8 @@ export interface RecordedAttachment {
   path: string,
   file_id: string | null,
   bytes: number,
-  /** Absent when the call supplied the file; `default` from `defaults.attachments`, `manus.md` found in the working directory. */
-  source?: 'default' | 'manus.md'
+  /** Absent when the call supplied the file; `default` from `defaults.attachments`, `rules` for a MANUS.md or AGENTS.md found in the working directory. */
+  source?: 'default' | 'rules'
 }
 
 export interface RecordedOutput {

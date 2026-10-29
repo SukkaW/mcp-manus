@@ -34,29 +34,34 @@ export async function resolveAttachments(paths: readonly string[], label = 'atta
   return resolved;
 }
 
-/** `MANUS.md` in the working directory and at the repository root, when they exist (design D5). */
-export async function findManusMd(dirs: readonly string[]): Promise<ResolvedAttachment[]> {
+/** Rules files Manus should read, Manus-specific ones first; `CLAUDE.md` and other vendor files stay out (design D5). */
+export const RULES_FILES = ['MANUS.md', 'AGENTS.md'] as const;
+
+/** The rules files present in the working directory and at the repository root, in `RULES_FILES` order. */
+export async function findRulesFiles(dirs: readonly string[]): Promise<ResolvedAttachment[]> {
   const found: ResolvedAttachment[] = [];
   const seen = new Set<string>();
-  for (let i = 0, len = dirs.length; i < len; i++) {
-    const candidate = path.join(dirs[i], 'MANUS.md');
-    try {
-      // eslint-disable-next-line no-await-in-loop -- two candidates at most
-      const real = await realpath(candidate);
-      // eslint-disable-next-line no-await-in-loop -- see above
-      const info = await stat(real);
-      if (info.isFile() && !seen.has(real)) {
-        seen.add(real);
-        found.push({ path: real, bytes: info.size, source: 'manus.md' });
+  for (let n = 0, nlen = RULES_FILES.length; n < nlen; n++) {
+    for (let i = 0, len = dirs.length; i < len; i++) {
+      const candidate = path.join(dirs[i], RULES_FILES[n]);
+      try {
+        // eslint-disable-next-line no-await-in-loop -- four candidates at most
+        const real = await realpath(candidate);
+        // eslint-disable-next-line no-await-in-loop -- see above
+        const info = await stat(real);
+        if (info.isFile() && !seen.has(real)) {
+          seen.add(real);
+          found.push({ path: real, bytes: info.size, source: 'rules' });
+        }
+      } catch {
+        // not present here
       }
-    } catch {
-      // no MANUS.md here
     }
   }
   return found;
 }
 
-/** The call's files first, then the configured defaults, then MANUS.md; a path given twice is sent once. */
+/** The call's files first, then the configured defaults, then the rules files; a path given twice is sent once. */
 export function mergeAttachments(...lists: ReadonlyArray<readonly ResolvedAttachment[]>): ResolvedAttachment[] {
   const merged: ResolvedAttachment[] = [];
   const seen = new Set<string>();

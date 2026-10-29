@@ -66,7 +66,7 @@
             "additionalProperties": {}
           },
           "attachments": {
-            "description": "Absolute paths of files on this Mac to give Manus. sandbox: uploaded to the task (Manus keeps them 48 hours). local: Manus reads them from these paths. Files in defaults.attachments of the config, and a MANUS.md in working_directory or its repository root, are added on their own; do not list them.",
+            "description": "Absolute paths of files on this Mac to give Manus. sandbox: uploaded to the task (Manus keeps them 48 hours). local: Manus reads them from these paths. Files in defaults.attachments of the config, and MANUS.md or AGENTS.md in working_directory or its repository root, are added on their own; do not list them.",
             "maxItems": 20,
             "type": "array",
             "items": {
@@ -683,7 +683,7 @@
             "description": "Your answer to the pending question, or a follow-up instruction for the same task."
           },
           "attachments": {
-            "description": "Absolute paths of files on this Mac to give Manus. sandbox: uploaded to the task (Manus keeps them 48 hours). local: Manus reads them from these paths. Files in defaults.attachments of the config, and a MANUS.md in working_directory or its repository root, are added on their own; do not list them.",
+            "description": "Absolute paths of files on this Mac to give Manus. sandbox: uploaded to the task (Manus keeps them 48 hours). local: Manus reads them from these paths. Files in defaults.attachments of the config, and MANUS.md or AGENTS.md in working_directory or its repository root, are added on their own; do not list them.",
             "maxItems": 20,
             "type": "array",
             "items": {

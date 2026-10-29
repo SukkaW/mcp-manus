@@ -21,7 +21,7 @@ import { appendAudit } from '../records/audit';
 import type { AuditAction } from '../records/audit';
 import type { Logger } from '../records/logs';
 import type { ExecFile } from '../credentials/exec';
-import { findManusMd, mergeAttachments, resolveAttachments, uploadAttachments, withFileParts, withLocalPaths } from './attachments';
+import { findRulesFiles, mergeAttachments, resolveAttachments, uploadAttachments, withFileParts, withLocalPaths } from './attachments';
 import type { ResolvedAttachment } from './attachments';
 import { autoDownload, downloadArtifacts, localPathOf, safeFileName } from './downloads';
 import type { DownloadRequest } from './downloads';
@@ -105,7 +105,7 @@ async function defaultAttachments(ctx: BridgeContext): Promise<ResolvedAttachmen
 }
 
 /** The working directory and, when it sits in a repository, the repository root; the worktree case already knows the root. */
-async function manusMdDirs(ctx: BridgeContext, dir: string, repo: string | null): Promise<string[]> {
+async function rulesDirs(ctx: BridgeContext, dir: string, repo: string | null): Promise<string[]> {
   const root = repo ?? await repoRoot(dir, ctx.execFile).catch(() => null);
   return root && root !== dir ? [dir, root] : [dir];
 }
@@ -378,7 +378,7 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
   const files = mergeAttachments(
     await resolveAttachments(input.attachments ?? []),
     await defaultAttachments(ctx),
-    target === 'local' && providedDirectory ? await findManusMd(await manusMdDirs(ctx, providedDirectory, repo)) : []
+    target === 'local' && providedDirectory ? await findRulesFiles(await rulesDirs(ctx, providedDirectory, repo)) : []
   );
 
   const deviceId = target === 'local' ? resolveDeviceId(ctx.config, ctx.env) : null;

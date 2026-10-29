@@ -132,7 +132,7 @@ describe('bridge/delegate', () => {
     await rejects(createDelegation(ctx, { prompt: 'x', working_directory: root, isolation: 'worktree' }, { waitSeconds: 0 }), 'inside a git repository');
   });
 
-  it('attaches defaults.attachments and a MANUS.md from the working directory or repository root on their own', async () => {
+  it('attaches defaults.attachments and the rules files from the working directory or repository root on their own', async () => {
     const fake = new FakeManus();
     const ctx = createContext(root, fake);
     const rules = path.join(root, 'rules.md');
@@ -142,15 +142,17 @@ describe('bridge/delegate', () => {
     await mkdir(path.join(repo, 'src'), { recursive: true });
     await execFile('git', ['-C', repo, 'init', '-q', '-b', 'main'], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } });
     await writeFile(path.join(repo, 'MANUS.md'), 'repo rules\n');
+    await writeFile(path.join(repo, 'src', 'AGENTS.md'), 'agents\n');
+    await writeFile(path.join(repo, 'CLAUDE.md'), 'claude only\n');
 
     const result = await createDelegation(ctx, { prompt: 'Do it', working_directory: path.join(repo, 'src'), attachments: [rules] }, { waitSeconds: 0 });
     const create = fake.requests.find((request) => request.pathname === '/v2/task.create')!;
     const content = (create.body!.message as { content: string }).content;
-    expect(content).toEqual(`Do it\n\nAttached files on this Mac (read them from these paths):\n- ${await realpath(rules)}\n- ${await realpath(path.join(repo, 'MANUS.md'))}`);
+    expect(content).toEqual(`Do it\n\nAttached files on this Mac (read them from these paths):\n- ${await realpath(rules)}\n- ${await realpath(path.join(repo, 'MANUS.md'))}\n- ${await realpath(path.join(repo, 'src', 'AGENTS.md'))}`);
     const record = JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.record), 'utf8')) as { attachments: Array<{ path: string, source?: string }> };
     // The call listed rules.md itself, so it is not counted as a default; MANUS.md came from the repository root.
-    expect(record.attachments.map((attachment) => attachment.source ?? 'call')).toEqual(['call', 'manus.md']);
-    expect(result.notes).toEqual([`Attached automatically: MANUS.md (${await realpath(repo)}).`]);
+    expect(record.attachments.map((attachment) => attachment.source ?? 'call')).toEqual(['call', 'rules', 'rules']);
+    expect(result.notes).toEqual([`Attached automatically: MANUS.md (${await realpath(repo)}), AGENTS.md (${await realpath(path.join(repo, 'src'))}).`]);
 
     const sandbox = await createDelegation(ctx, { prompt: 'Cloud', target: 'sandbox' }, { waitSeconds: 0 });
     expect(sandbox.notes).toEqual(['Attached automatically: rules.md (defaults.attachments).']);

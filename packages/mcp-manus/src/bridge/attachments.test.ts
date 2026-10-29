@@ -7,7 +7,7 @@ import { asyncNoop } from 'foxts/noop';
 import { ManusClient } from 'manus-api';
 import { FakeManus } from '../../test/fake-manus';
 import { BridgeError } from '../errors';
-import { findManusMd, mergeAttachments, resolveAttachments, uploadAttachments, withFileParts, withLocalPaths } from './attachments';
+import { findRulesFiles, mergeAttachments, resolveAttachments, uploadAttachments, withFileParts, withLocalPaths } from './attachments';
 
 async function rejects(promise: Promise<unknown>, fragment: string): Promise<void> {
   try {
@@ -76,12 +76,14 @@ describe('bridge/attachments', () => {
       .toEqual('Do it\n\nAttached files on this Mac (read them from these paths):\n- /a/b.txt\n- /c d/e.pdf');
   });
 
-  it('finds MANUS.md where it exists and merges lists without repeating a path', async () => {
+  it('finds MANUS.md and AGENTS.md where they exist, Manus first, and merges lists without repeating a path', async () => {
     await writeFile(path.join(root, 'MANUS.md'), 'rules\n');
-    const found = await findManusMd([path.join(root, 'dir'), root, root]);
-    expect(found.map((entry) => [path.basename(entry.path), entry.source])).toEqual([['MANUS.md', 'manus.md']]);
+    await writeFile(path.join(root, 'dir', 'AGENTS.md'), 'agents\n');
+    await writeFile(path.join(root, 'CLAUDE.md'), 'claude\n');
+    const found = await findRulesFiles([path.join(root, 'dir'), root, root]);
+    expect(found.map((entry) => [path.basename(entry.path), entry.source])).toEqual([['MANUS.md', 'rules'], ['AGENTS.md', 'rules']]);
     const a = { path: '/x/a', bytes: 1 };
     expect(mergeAttachments([a], [{ path: '/x/a', bytes: 1, source: 'default' }, { path: '/x/b', bytes: 2, source: 'default' }], found))
-      .toEqual([a, { path: '/x/b', bytes: 2, source: 'default' }, found[0]]);
+      .toEqual([a, { path: '/x/b', bytes: 2, source: 'default' }, ...found]);
   });
 });
