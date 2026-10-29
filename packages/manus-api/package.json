@@ -2,7 +2,6 @@
   "name": "manus-api",
   "version": "0.0.0",
   "description": "Typed client for the Manus API v2",
-  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/SukkaW/mcp-manus",
@@ -29,11 +28,12 @@
     "test": "SWC_NODE_IGNORE_DYNAMIC=1 SWC_NODE_INLINE_SOURCE_MAP=1 nyc mocha",
     "typecheck": "tsc --build --noEmit"
   },
-  "author": "SukkaW <https://skk.moe>",
   "keywords": [
     "manus",
     "manus-api"
   ],
+  "author": "SukkaW <https://skk.moe>",
+  "license": "MIT",
   "dependencies": {
     "@henrygd/queue": "^1.2.0",
     "foxts": "^5.9.1"
