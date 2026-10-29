@@ -71,6 +71,7 @@ Everything lives under `~/Manus MCP/` (change it with `MANUS_MCP_ROOT`). Each ta
 | `defaults.agent_profile`, `defaults.effort` | `standard`, none | Manus profile and, for `max`, the effort |
 | `defaults.wait_seconds` | `600` | How long a call waits before returning a running task |
 | `defaults.locale`, `defaults.share_visibility` | account setting, `private` | Output language and task visibility |
+| `defaults.attachments` | `[]` | Absolute paths attached to every delegation, such as a rules file. A `MANUS.md` in the working directory or its repository root is attached on its own |
 | `limits.auto_download_max_mb` | `100` | Per-task budget for automatic downloads of sandbox files |
 | `limits.max_return_chars` | `10000` | Size cap of a tool result; the full report is on disk |
 

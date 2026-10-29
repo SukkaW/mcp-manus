@@ -155,6 +155,24 @@ export async function checkWorktrees(tasks: readonly ListedTask[], execFile: Exe
 
 const SIZE_WARN_BYTES = 5 * 1024 * 1024 * 1024;
 
+/** Every `defaults.attachments` entry must be an existing file, or every delegation would fail (design D5). */
+export async function checkDefaultAttachments(config: BridgeConfig): Promise<Check> {
+  const { attachments } = config.defaults;
+  if (attachments.length === 0) return { name: 'Default attachments', level: 'ok', detail: 'none configured' };
+  const missing: string[] = [];
+  for (let i = 0, len = attachments.length; i < len; i++) {
+    try {
+      // eslint-disable-next-line no-await-in-loop -- a handful of files
+      if (!(await stat(attachments[i])).isFile()) missing.push(attachments[i]);
+    } catch {
+      missing.push(attachments[i]);
+    }
+  }
+  return missing.length === 0
+    ? { name: 'Default attachments', level: 'ok', detail: attachments.join(', ') }
+    : { name: 'Default attachments', level: 'fail', detail: `not a readable file, every manus_delegate would fail: ${missing.join(', ')}` };
+}
+
 export async function checkSize(paths: BridgePaths): Promise<Check> {
   const bytes = await directorySize(paths.root);
   return bytes > SIZE_WARN_BYTES
@@ -256,7 +274,7 @@ export async function runDoctor(env: NodeJS.ProcessEnv = process.env): Promise<n
   checks.push({ name: 'Local control grant', level: 'skip', detail: 'verified by the first local task; HTTP 403 permission_denied means the API key has no remote-control grant in Manus Desktop' });
 
   const tasks = await listTasks(paths);
-  appendArrayInPlace(checks, [await checkIndex(paths, tasks), await checkWorktrees(tasks), await checkManusIgnore(tasks), await checkSize(paths)]);
+  appendArrayInPlace(checks, [await checkDefaultAttachments(config), await checkIndex(paths, tasks), await checkWorktrees(tasks), await checkManusIgnore(tasks), await checkSize(paths)]);
 
   print(checks);
   return checks.some((check) => check.level === 'fail') ? 1 : 0;

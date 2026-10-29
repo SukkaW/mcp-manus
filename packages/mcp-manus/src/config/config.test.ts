@@ -33,7 +33,8 @@ describe('config', () => {
         isolation: 'shared',
         wait_seconds: 600,
         locale: null,
-        share_visibility: 'private'
+        share_visibility: 'private',
+        attachments: []
       },
       limits: { max_return_chars: 10000, auto_download_max_mb: 100, poll_budget_per_min: 60 }
     });

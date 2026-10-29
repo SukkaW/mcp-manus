@@ -35,7 +35,9 @@ export const configSchema = z.object({
     isolation: z.enum(['shared', 'worktree']).default('shared'),
     wait_seconds: z.number().int().min(0).max(1800).default(600),
     locale: z.string().min(1).nullable().default(null),
-    share_visibility: z.enum(['private', 'team', 'public']).default('private')
+    share_visibility: z.enum(['private', 'team', 'public']).default('private'),
+    /** Absolute paths attached to every `manus_delegate`, such as a rules file (design D5). */
+    attachments: z.array(z.string().min(1)).default([])
   }).prefault({}),
   limits: z.object({
     max_return_chars: z.number().int().positive().default(10000),

@@ -25,7 +25,9 @@ export interface TaskTurn {
 export interface RecordedAttachment {
   path: string,
   file_id: string | null,
-  bytes: number
+  bytes: number,
+  /** Absent when the call supplied the file; `default` from `defaults.attachments`, `manus.md` found in the working directory. */
+  source?: 'default' | 'manus.md'
 }
 
 export interface RecordedOutput {

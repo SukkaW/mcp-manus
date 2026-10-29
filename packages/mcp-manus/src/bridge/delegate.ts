@@ -21,7 +21,7 @@ import { appendAudit } from '../records/audit';
 import type { AuditAction } from '../records/audit';
 import type { Logger } from '../records/logs';
 import type { ExecFile } from '../credentials/exec';
-import { resolveAttachments, uploadAttachments, withFileParts, withLocalPaths } from './attachments';
+import { findManusMd, mergeAttachments, resolveAttachments, uploadAttachments, withFileParts, withLocalPaths } from './attachments';
 import type { ResolvedAttachment } from './attachments';
 import { autoDownload, downloadArtifacts, localPathOf, safeFileName } from './downloads';
 import type { DownloadRequest } from './downloads';
@@ -83,11 +83,11 @@ function sleeper(ctx: BridgeContext): ((ms: number) => Promise<void>) | undefine
 async function attachFiles(ctx: BridgeContext, target: 'local' | 'sandbox', prompt: string, files: readonly ResolvedAttachment[], record: TaskRecord): Promise<Message['content']> {
   if (files.length === 0) return prompt;
   if (target === 'local') {
-    appendArrayInPlace(record.attachments, files.map((file) => ({ path: file.path, file_id: null, bytes: file.bytes })));
+    appendArrayInPlace(record.attachments, files.map((file) => ({ path: file.path, file_id: null, bytes: file.bytes, ...(file.source && { source: file.source }) })));
     return withLocalPaths(prompt, files);
   }
   const uploaded = await uploadAttachments(ctx.client, files, sleeper(ctx));
-  appendArrayInPlace(record.attachments, uploaded.map(({ path: filePath, file_id, bytes }) => ({ path: filePath, file_id, bytes })));
+  appendArrayInPlace(record.attachments, uploaded.map(({ path: filePath, file_id, bytes }, i) => ({ path: filePath, file_id, bytes, ...(files[i].source && { source: files[i].source }) })));
   return withFileParts(prompt, uploaded);
 }
 
@@ -96,6 +96,29 @@ function firstLine(text: string): string {
 }
 
 const audit = (ctx: BridgeContext, action: AuditAction, record: TaskRecord) => appendAudit(ctx.paths, ctx.clientLabel, action, record);
+
+/** `defaults.attachments` ride on every delegation, so rules files need no agent to remember them (design D5). */
+async function defaultAttachments(ctx: BridgeContext): Promise<ResolvedAttachment[]> {
+  const files = await resolveAttachments(ctx.config.defaults.attachments, 'defaults.attachments');
+  for (let i = 0, len = files.length; i < len; i++) files[i].source = 'default';
+  return files;
+}
+
+/** The working directory and, when it sits in a repository, the repository root; the worktree case already knows the root. */
+async function manusMdDirs(ctx: BridgeContext, dir: string, repo: string | null): Promise<string[]> {
+  const root = repo ?? await repoRoot(dir, ctx.execFile).catch(() => null);
+  return root && root !== dir ? [dir, root] : [dir];
+}
+
+function automaticAttachmentsNote(record: TaskRecord): string | undefined {
+  if (currentTurn(record).n !== 1) return undefined;
+  const parts: string[] = [];
+  for (let i = 0, len = record.attachments.length; i < len; i++) {
+    const { path: filePath, source } = record.attachments[i];
+    if (source) parts.push(`${path.basename(filePath)} (${source === 'default' ? 'defaults.attachments' : path.dirname(filePath)})`);
+  }
+  return parts.length === 0 ? undefined : `Attached automatically: ${parts.join(', ')}.`;
+}
 
 /**
  * Validates a caller-supplied directory and returns its real path. Manus Desktop rejected a task
@@ -219,6 +242,8 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
     }
   }
   if (status === 'running' && !summary) summary = `Manus is ${task.status}.`;
+  const automatic = automaticAttachmentsNote(record);
+  if (automatic) notes.push(automatic);
 
   const pending = status === 'needs_input' && envelope
     ? pendingFromEnvelope(envelope)
@@ -350,7 +375,11 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
   }
   const providedDirectory = input.working_directory === undefined ? null : await resolveDirectory(input.working_directory, 'working_directory');
   const repo = isolation === 'worktree' ? await repoRoot(providedDirectory!, ctx.execFile) : null;
-  const files = await resolveAttachments(input.attachments ?? []);
+  const files = mergeAttachments(
+    await resolveAttachments(input.attachments ?? []),
+    await defaultAttachments(ctx),
+    target === 'local' && providedDirectory ? await findManusMd(await manusMdDirs(ctx, providedDirectory, repo)) : []
+  );
 
   const deviceId = target === 'local' ? resolveDeviceId(ctx.config, ctx.env) : null;
   if (target === 'local' && !deviceId) {

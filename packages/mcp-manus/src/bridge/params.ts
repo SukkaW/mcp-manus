@@ -9,7 +9,7 @@ const agentProfile = z.enum(AGENT_PROFILES).optional().describe('lite for simple
 const effort = z.enum(AGENT_EFFORTS).optional().describe('Thinking effort, only with agent_profile max (passing effort alone implies max). medium < high < extra (Manus default) < ultra (slowest, most credits).');
 const waitSeconds = z.number().int().min(0).max(1800).optional().describe('How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.');
 const taskId = z.string().min(1).describe('The task_id returned by manus_delegate.');
-const attachments = z.array(z.string()).max(20).optional().describe('Absolute paths of files on this Mac to give Manus. sandbox: uploaded to the task (Manus keeps them 48 hours). local: Manus reads them from these paths.');
+const attachments = z.array(z.string()).max(20).optional().describe('Absolute paths of files on this Mac to give Manus. sandbox: uploaded to the task (Manus keeps them 48 hours). local: Manus reads them from these paths. Files in defaults.attachments of the config, and a MANUS.md in working_directory or its repository root, are added on their own; do not list them.');
 
 export const delegateInputSchema = z.object({
   prompt: z.string().min(1).describe('Self-contained task description: goal, constraints, acceptance criteria and the expected output. Manus does not see this conversation.'),

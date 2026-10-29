@@ -8,28 +8,67 @@ import type { RecordedAttachment } from '../records/task-record';
 
 export interface ResolvedAttachment {
   path: string,
-  bytes: number
+  bytes: number,
+  /** Where the file came from when not from the call itself (design D5). */
+  source?: RecordedAttachment['source']
 }
 
-/** Absolute paths of existing regular files, resolved like `working_directory` (design 6.4). */
-export async function resolveAttachments(paths: readonly string[]): Promise<ResolvedAttachment[]> {
+/** Absolute paths of existing regular files, resolved like `working_directory` (design 6.4). `label` names the list in errors. */
+export async function resolveAttachments(paths: readonly string[], label = 'attachments'): Promise<ResolvedAttachment[]> {
   const resolved: ResolvedAttachment[] = [];
   for (let i = 0, len = paths.length; i < len; i++) {
     const given = paths[i];
-    if (!path.isAbsolute(given)) throw new BridgeError(`attachments[${i}] must be an absolute path, got "${given}".`);
+    if (!path.isAbsolute(given)) throw new BridgeError(`${label}[${i}] must be an absolute path, got "${given}".`);
     let real: string;
     try {
       // eslint-disable-next-line no-await-in-loop -- checked in order so the error names one path
       real = await realpath(given);
     } catch (error) {
-      throw new BridgeError(`attachments[${i}] does not exist: ${given}`, { cause: error });
+      throw new BridgeError(`${label}[${i}] does not exist: ${given}`, { cause: error });
     }
     // eslint-disable-next-line no-await-in-loop -- see above
     const info = await stat(real);
-    if (!info.isFile()) throw new BridgeError(`attachments[${i}] is not a file: ${given}`);
+    if (!info.isFile()) throw new BridgeError(`${label}[${i}] is not a file: ${given}`);
     resolved.push({ path: real, bytes: info.size });
   }
   return resolved;
+}
+
+/** `MANUS.md` in the working directory and at the repository root, when they exist (design D5). */
+export async function findManusMd(dirs: readonly string[]): Promise<ResolvedAttachment[]> {
+  const found: ResolvedAttachment[] = [];
+  const seen = new Set<string>();
+  for (let i = 0, len = dirs.length; i < len; i++) {
+    const candidate = path.join(dirs[i], 'MANUS.md');
+    try {
+      // eslint-disable-next-line no-await-in-loop -- two candidates at most
+      const real = await realpath(candidate);
+      // eslint-disable-next-line no-await-in-loop -- see above
+      const info = await stat(real);
+      if (info.isFile() && !seen.has(real)) {
+        seen.add(real);
+        found.push({ path: real, bytes: info.size, source: 'manus.md' });
+      }
+    } catch {
+      // no MANUS.md here
+    }
+  }
+  return found;
+}
+
+/** The call's files first, then the configured defaults, then MANUS.md; a path given twice is sent once. */
+export function mergeAttachments(...lists: ReadonlyArray<readonly ResolvedAttachment[]>): ResolvedAttachment[] {
+  const merged: ResolvedAttachment[] = [];
+  const seen = new Set<string>();
+  for (let i = 0, len = lists.length; i < len; i++) {
+    const list = lists[i];
+    for (let j = 0, jlen = list.length; j < jlen; j++) {
+      if (seen.has(list[j].path)) continue;
+      seen.add(list[j].path);
+      merged.push(list[j]);
+    }
+  }
+  return merged;
 }
 
 export interface UploadedAttachment extends RecordedAttachment {

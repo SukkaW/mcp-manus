@@ -3,13 +3,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
-import { LAYOUT_VERSION } from '../config/config';
+import { defaultConfig, LAYOUT_VERSION } from '../config/config';
 import { resolvePaths } from '../config/paths';
 import type { BridgePaths } from '../config/paths';
 import type { ExecFile } from '../credentials/exec';
 import { appendIndex, newTaskRecord, writeTaskRecord } from '../records/task-record';
 import type { ListedTask } from '../records/task-record';
-import { checkIndex, checkLayout, checkManusIgnore, checkSize, checkWorktrees } from './doctor';
+import { checkDefaultAttachments, checkIndex, checkLayout, checkManusIgnore, checkSize, checkWorktrees } from './doctor';
 
 const prunable: ExecFile = () => Promise.resolve({ stdout: 'worktree /repo\nHEAD abc\n\nworktree /gone\nHEAD abc\nprunable gitdir file points to non-existent location\n\n', stderr: '' });
 const clean: ExecFile = () => Promise.resolve({ stdout: 'worktree /repo\nHEAD abc\n\n', stderr: '' });
@@ -74,5 +74,19 @@ describe('commands/doctor checks', () => {
     const check = await checkSize(paths);
     expect(check.level).toEqual('ok');
     expect(check.detail).toInclude('KB');
+  });
+
+  it('verifies that every default attachment is a file', async () => {
+    const config = defaultConfig();
+    expect((await checkDefaultAttachments(config)).detail).toEqual('none configured');
+    const rules = path.join(root, 'rules.md');
+    await writeFile(rules, 'x');
+    config.defaults.attachments = [rules];
+    expect((await checkDefaultAttachments(config)).level).toEqual('ok');
+    config.defaults.attachments = [rules, path.join(root, 'nope.md'), root];
+    const check = await checkDefaultAttachments(config);
+    expect(check.level).toEqual('fail');
+    expect(check.detail).toInclude('nope.md');
+    expect(check.detail).toInclude(root);
   });
 });
