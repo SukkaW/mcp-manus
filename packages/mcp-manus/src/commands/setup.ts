@@ -1,0 +1,113 @@
+/* eslint-disable no-console -- CLI output */
+import process, { stdin, stdout } from 'node:process';
+import { createInterface } from 'node:readline/promises';
+import { AGENT_EFFORTS, AGENT_PROFILES, ManusClient } from 'manus-api';
+import { defaultConfig, loadConfig, saveConfig } from '../config/config';
+import { readDesktopDeviceId } from '../config/device';
+import { resolvePaths } from '../config/paths';
+import { createCredentialProvider } from '../credentials';
+import { findOp, listOpAccounts } from '../credentials/onepassword';
+import { describeError } from '../errors';
+
+/** Interactive first-time configuration (design D15.3 and 6.3). Reads the key once to validate it; never prints or stores it. */
+export async function runSetup(env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const paths = resolvePaths(env);
+  const config = await loadConfig(paths) ?? defaultConfig();
+  const rl = createInterface({ input: stdin, output: stdout });
+  // Closing stdin (Ctrl-D, or a pipe running dry) must end setup with an error, not a silent exit 0.
+  const closed = new AbortController();
+  rl.once('close', () => closed.abort());
+
+  const ask = async (question: string, fallback = ''): Promise<string> => {
+    const answer = (await rl.question(fallback ? `${question} [${fallback}]: ` : `${question}: `, { signal: closed.signal })).trim();
+    return answer || fallback;
+  };
+  const choose = async <T extends string>(question: string, options: readonly T[], fallback: T): Promise<T> => {
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop -- interactive prompt
+      const answer = await ask(`${question} (${options.join('/')})`, fallback);
+      if ((options as readonly string[]).includes(answer)) return answer as T;
+      console.log(`Choose one of: ${options.join(', ')}`);
+    }
+  };
+
+  try {
+    console.log(`Config file: ${paths.configFile}`);
+
+    config.credentials.source = await choose('API key source', ['keychain', '1password'], config.credentials.source);
+
+    if (config.credentials.source === '1password') {
+      const { onepassword } = config.credentials;
+      let opPath = await findOp(onepassword.op_path, env);
+      if (!opPath) {
+        opPath = await ask('op was not found. Path to the 1Password CLI binary');
+        onepassword.op_path = opPath;
+      }
+
+      const accounts = await listOpAccounts(opPath);
+      if (accounts.length > 1) {
+        console.log('1Password accounts:');
+        for (let i = 0, len = accounts.length; i < len; i++) {
+          const account = accounts[i];
+          console.log(`  ${i + 1}. ${account.url ?? ''}  ${account.email ?? ''}  user ${account.user_uuid ?? ''}`);
+        }
+        const current = accounts.findIndex((account) => onepassword.account !== null && [account.url, account.user_uuid, account.account_uuid].includes(onepassword.account));
+        const picked = accounts.at(Number(await ask('Account number', current === -1 ? '' : String(current + 1))) - 1);
+        if (!picked) {
+          console.error('No such account.');
+          return 1;
+        }
+        // The user ID is unambiguous even when two accounts share a sign-in address.
+        onepassword.account = picked.user_uuid ?? picked.account_uuid ?? picked.url ?? null;
+      } else {
+        onepassword.account = null;
+      }
+
+      onepassword.reference = await ask('Secret reference (op://<vault>/<item>/<field>)', onepassword.reference ?? '');
+    } else {
+      const { service, account } = config.credentials.keychain;
+      console.log('Store the key in the macOS Keychain from your own terminal (the input is hidden):');
+      console.log(`\n  security add-generic-password -U -s ${service} -a ${account} -w\n`);
+      await ask('Press Enter when done');
+    }
+
+    const provider = createCredentialProvider(config.credentials, { env });
+    console.log(provider.source === 'env'
+      ? 'MANUS_API_KEY is set; validating that key instead of the configured source.'
+      : `Reading the key from ${provider.source}${provider.source === '1password' ? ' (approve the 1Password prompt if it appears)' : ''}...`);
+    await provider.getApiKey();
+
+    const client = new ManusClient({ getApiKey: () => provider.getApiKey() });
+    const me = await client.userMe();
+    console.log(`Manus API: ok, ${me.name ? `${me.name} (${me.user_id})` : me.user_id}`);
+
+    let desktop: string | undefined;
+    try {
+      desktop = await readDesktopDeviceId();
+    } catch {
+      // Desktop storage unreadable; the user types the ID instead
+    }
+    if (desktop) console.log(`Manus Desktop on this Mac reports device ID ${desktop}`);
+    const deviceId = await ask('Device ID for local tasks (empty to skip)', config.device_id ?? desktop ?? '');
+    config.device_id = deviceId || null;
+
+    config.defaults.target = await choose('Default target', ['local', 'sandbox'], config.defaults.target);
+    config.defaults.agent_profile = await choose('Default agent profile', AGENT_PROFILES, config.defaults.agent_profile);
+    if (config.defaults.agent_profile === 'max') {
+      const effort = await choose('Default effort for max', [...AGENT_EFFORTS, 'none'], config.defaults.effort ?? 'none');
+      config.defaults.effort = effort === 'none' ? null : effort;
+    } else {
+      config.defaults.effort = null;
+    }
+
+    await saveConfig(paths, config);
+    console.log(`Saved ${paths.configFile}`);
+    console.log('Next: run `mcp-manus doctor`.');
+    return 0;
+  } catch (error) {
+    console.error(closed.signal.aborted ? 'Input closed before setup finished. Nothing was saved.' : describeError(error));
+    return 1;
+  } finally {
+    rl.close();
+  }
+}

@@ -23,3 +23,31 @@ export function formatAgentProfile(profile: AgentProfile, effort?: AgentEffort):
 
   return effort == null ? 'max' : `max-${effort}`;
 }
+
+export interface ParsedAgentProfile {
+  agent_profile: AgentProfile,
+  effort?: AgentEffort
+}
+
+/** `manus-1.6-`, `2.0-`, `1.6` ... the version segment is ignored by the API and carries no information. */
+const LEGACY_VERSION_PREFIX = /^(?:manus-)?\d+(?:\.\d+)*-?/;
+
+/**
+ * Normalize the profile reported by the API, which uses the legacy versioned form (`manus-1.6`,
+ * `manus-1.6-lite`, `manus-1.6-max-high`; P0 T4, T5, T8). A bare version means `standard`.
+ * Returns `undefined` for values this version does not know.
+ */
+export function parseAgentProfile(value: string | null | undefined): ParsedAgentProfile | undefined {
+  if (value == null) return undefined;
+  const rest = value.replace(LEGACY_VERSION_PREFIX, '');
+  if (rest === '' || rest === 'standard') return { agent_profile: 'standard' };
+  if (rest === 'lite') return { agent_profile: 'lite' };
+  if (rest === 'max') return { agent_profile: 'max' };
+  if (rest.startsWith('max-')) {
+    const effort = rest.slice('max-'.length);
+    if ((AGENT_EFFORTS as readonly string[]).includes(effort)) {
+      return { agent_profile: 'max', effort: effort as AgentEffort };
+    }
+  }
+  return undefined;
+}

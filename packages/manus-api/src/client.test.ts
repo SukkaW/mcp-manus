@@ -1,0 +1,190 @@
+import { describe, it } from 'mocha';
+import { expect } from 'earl';
+import { noop } from 'foxts/noop';
+import { ManusApiError, ManusClient } from './client';
+import type { PollQueue } from './client';
+
+interface Recorded {
+  url: URL,
+  method: string,
+  headers: Record<string, string>,
+  body: string | undefined
+}
+
+function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}) {
+  return Response.json(body, { status, headers });
+}
+
+function createFetch(responses: Array<Response | Error>) {
+  const calls: Recorded[] = [];
+  let next = 0;
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    calls.push({
+      url: input instanceof URL ? input : new URL(typeof input === 'string' ? input : input.url),
+      method: init?.method ?? 'GET',
+      headers: init?.headers as Record<string, string>,
+      body: init?.body as string | undefined
+    });
+    const response = responses.at(next++);
+    if (response === undefined) return Promise.reject(new Error('unexpected request'));
+    return Error.isError(response) ? Promise.reject(response) : Promise.resolve(response);
+  };
+  return { fetch, calls };
+}
+
+const rateLimited = () => jsonResponse(429, { ok: false, error: { code: 'rate_limited', message: 'slow down' } }, { 'retry-after': '1' });
+
+function createClient(responses: Array<Response | Error>, overrides: Partial<ConstructorParameters<typeof ManusClient>[0]> = {}) {
+  const { fetch, calls } = createFetch(responses);
+  const sleeps: number[] = [];
+  const client = new ManusClient({
+    getApiKey: () => 'secret-key',
+    fetch,
+    sleep(ms) {
+      sleeps.push(ms);
+      return Promise.resolve();
+    },
+    ...overrides
+  });
+  return { client, calls, sleeps };
+}
+
+describe('ManusClient', () => {
+  it('sends the key header and query parameters, skipping undefined values', async () => {
+    const { client, calls } = createClient([jsonResponse(200, { ok: true, task_id: 't', messages: [], has_more: false })]);
+    const result = await client.taskListMessages({ task_id: 't', verbose: true, limit: undefined, order: 'asc' });
+
+    expect(result.messages).toEqual([]);
+    expect(calls[0].method).toEqual('GET');
+    expect(calls[0].url.pathname).toEqual('/v2/task.listMessages');
+    expect(calls[0].url.searchParams.get('task_id')).toEqual('t');
+    expect(calls[0].url.searchParams.get('verbose')).toEqual('true');
+    expect(calls[0].url.searchParams.get('order')).toEqual('asc');
+    expect(calls[0].url.searchParams.has('limit')).toEqual(false);
+    expect(calls[0].headers['x-manus-api-key']).toEqual('secret-key');
+    expect(calls[0].body).toEqual(undefined);
+  });
+
+  it('posts JSON bodies', async () => {
+    const { client, calls } = createClient([jsonResponse(200, { ok: true, task_id: 'abc', task_url: 'https://manus.im/app/abc' })]);
+    const result = await client.taskCreate({ message: { content: 'hi' }, execution_environment: { kind: 'sandbox' } });
+
+    expect(result.task_id).toEqual('abc');
+    expect(calls[0].method).toEqual('POST');
+    expect(calls[0].headers['content-type']).toEqual('application/json');
+    expect(JSON.parse(calls[0].body!)).toEqual({ message: { content: 'hi' }, execution_environment: { kind: 'sandbox' } });
+  });
+
+  it('turns the error envelope into ManusApiError', async () => {
+    const { client } = createClient([
+      jsonResponse(403, { ok: false, request_id: 'req-1', error: { code: 'permission_denied', message: 'Not authorized to create a task on this device' } })
+    ]);
+
+    try {
+      await client.taskCreate({ message: { content: 'x' } });
+      throw new Error('expected rejection');
+    } catch (error) {
+      expect(error).toBeA(ManusApiError);
+      expect((error as ManusApiError).message).toEqual('Not authorized to create a task on this device');
+      expect((error as ManusApiError).status).toEqual(403);
+      expect((error as ManusApiError).code).toEqual('permission_denied');
+      expect((error as ManusApiError).requestId).toEqual('req-1');
+    }
+  });
+
+  it('rejects a 2xx response whose body says ok=false', async () => {
+    const { client } = createClient([jsonResponse(200, { ok: false, error: { code: 'weird', message: 'nope' } })]);
+    await expect(client.userMe()).toBeRejectedWith(ManusApiError, 'nope');
+  });
+
+  it('re-reads the key once after a 401', async () => {
+    let unauthorizedCalls = 0;
+    const keys = ['stale-key', 'fresh-key'];
+    const { client, calls } = createClient([
+      jsonResponse(401, { ok: false, error: { code: 'unauthenticated', message: 'missing authentication' } }),
+      jsonResponse(200, { ok: true, user_id: 'u1' })
+    ], {
+      getApiKey: () => keys[Math.min(unauthorizedCalls, 1)],
+      onUnauthorized() {
+        unauthorizedCalls++;
+      }
+    });
+
+    const result = await client.userMe();
+    expect(result.user_id).toEqual('u1');
+    expect(unauthorizedCalls).toEqual(1);
+    expect(calls.map((c) => c.headers['x-manus-api-key'])).toEqual(['stale-key', 'fresh-key']);
+  });
+
+  it('gives up after the second 401', async () => {
+    const { client } = createClient([
+      jsonResponse(401, { ok: false, error: { code: 'unauthenticated', message: 'nope' } }),
+      jsonResponse(401, { ok: false, error: { code: 'unauthenticated', message: 'still nope' } })
+    ], { onUnauthorized: noop });
+
+    await expect(client.userMe()).toBeRejectedWith(ManusApiError, 'still nope');
+  });
+
+  it('backs off on 429 and honors Retry-After', async () => {
+    const { client, sleeps } = createClient([
+      jsonResponse(429, { ok: false, error: { code: 'rate_limited', message: 'slow down' } }, { 'retry-after': '2' }),
+      jsonResponse(429, { ok: false, error: { code: 'rate_limited', message: 'slow down' } }),
+      jsonResponse(200, { ok: true, user_id: 'u1' })
+    ]);
+
+    const result = await client.userMe();
+    expect(result.user_id).toEqual('u1');
+    expect(sleeps.length).toEqual(2);
+    expect(sleeps[0]).toEqual(2000);
+    expect(sleeps[1]).toBeGreaterThanOrEqual(2000);
+    expect(sleeps[1]).toBeLessThanOrEqual(3000);
+  });
+
+  it('stops retrying 429 after the retry budget', async () => {
+    const { client, sleeps } = createClient([rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited()]);
+
+    await expect(client.userMe()).toBeRejectedWith(ManusApiError, 'slow down');
+    expect(sleeps.length).toEqual(5);
+  });
+
+  it('wraps network failures', async () => {
+    const { client } = createClient([new TypeError('fetch failed')]);
+    try {
+      await client.userMe();
+      throw new Error('expected rejection');
+    } catch (error) {
+      expect(error).toBeA(ManusApiError);
+      expect((error as ManusApiError).status).toEqual(0);
+      expect((error as ManusApiError).code).toEqual('network');
+    }
+  });
+
+  it('records the rate-limit headers of the last response', async () => {
+    const { client } = createClient([
+      jsonResponse(200, { ok: true, user_id: 'u1' }, { 'x-ratelimit-limit': '1000', 'x-ratelimit-remaining': '998', 'x-ratelimit-reset': '59' })
+    ]);
+    await client.userMe();
+    expect(client.lastRateLimit).toEqual({ limit: 1000, remaining: 998, reset: 59 });
+  });
+
+  it('runs only the polling endpoints through the poll queue', async () => {
+    let queued = 0;
+    const pollQueue: PollQueue = {
+      add<T>(fn: () => PromiseLike<T>) {
+        queued++;
+        return Promise.resolve(fn());
+      }
+    };
+    const { client } = createClient([
+      jsonResponse(200, { ok: true, user_id: 'u1' }),
+      jsonResponse(200, { ok: true, task: { id: 't', status: 'running' } }),
+      jsonResponse(200, { ok: true, task_id: 't', messages: [] })
+    ], { pollQueue });
+
+    await client.userMe();
+    expect(queued).toEqual(0);
+    await client.taskDetail('t');
+    await client.taskListMessages({ task_id: 't' });
+    expect(queued).toEqual(2);
+  });
+});
