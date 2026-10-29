@@ -1,7 +1,7 @@
 {
   "name": "mcp-manus-monorepo",
   "private": true,
-  "description": "Use Manus as a subagent from Claude Code and Codex over MCP",
+  "description": "Use Manus from Claude Code and Codex over MCP",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/SukkaW/mcp-manus.git"
@@ -10,11 +10,14 @@
     "build": "turbo run build",
     "lint": "turbo run build && eslint --format=sukka .",
     "typecheck": "turbo run typecheck",
-    "test": "turbo run test"
+    "test": "turbo run test",
+    "prerelease": "pnpm run build && pnpm run lint && pnpm run typecheck && pnpm run test",
+    "release": "bumpp -r --install --commit \"release: %s\" --tag \"%s\""
   },
   "devDependencies": {
     "@eslint-sukka/node": "^9.2.1",
     "@types/node": "^24.19.2",
+    "bumpp": "^12.3.0",
     "eslint": "^10.13.0",
     "eslint-config-sukka": "^9.2.1",
     "eslint-formatter-sukka": "^9.2.1",

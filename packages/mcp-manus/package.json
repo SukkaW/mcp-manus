@@ -1,8 +1,8 @@
 {
   "name": "mcp-manus",
   "version": "0.0.0",
-  "private": true,
-  "description": "Use Manus as a subagent from Claude Code and Codex: delegate tasks over MCP, run them on your Mac or in the Manus cloud sandbox, and get the results back",
+  "description": "Use Manus from Claude Code and Codex: delegate tasks over MCP, run them on your Mac or in the Manus cloud sandbox, and get the results back",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/SukkaW/mcp-manus",
@@ -20,6 +20,16 @@
     "typecheck": "tsc --build --noEmit"
   },
   "author": "SukkaW <https://skk.moe>",
+  "keywords": [
+    "manus",
+    "mcp",
+    "model-context-protocol",
+    "claude-code",
+    "codex"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
     "atomically": "^2.1.1",

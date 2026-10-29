@@ -94,4 +94,4 @@ pnpm run lint       # eslint-config-sukka with typed linting
 
 ## License
 
-Private, not published.
+MIT.
