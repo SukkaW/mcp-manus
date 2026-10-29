@@ -1,0 +1,21 @@
+{
+  "all": true,
+  "include": [
+    "src/**"
+  ],
+  "exclude": [
+    "src/**/*.test.ts",
+    "test/**"
+  ],
+  "extension": [
+    ".ts"
+  ],
+  "parser-plugins": [
+    "typescript"
+  ],
+  "reporter": [
+    "text",
+    "text-summary",
+    "lcov"
+  ]
+}

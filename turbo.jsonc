@@ -1,0 +1,55 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": {
+    "globalConfiguration": true
+  },
+  "global": {
+    // Not part of any hash, they only tell tools where to put temporary / cache files (turbo's strict
+    // env mode would otherwise strip them, e.g. swc-node then falls back to /tmp)
+    "passThroughEnv": [
+      "TMPDIR"
+    ]
+  },
+  "tasks": {
+    "build": {
+      "dependsOn": [
+        "^build"
+      ],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/tsconfig.base.json",
+        "!**/*.test.ts",
+        "!test/**",
+        "!**/*.md"
+      ],
+      "outputs": [
+        "dist/**"
+      ]
+    },
+    // mcp-manus imports manus-api through its built `dist`
+    "test": {
+      "dependsOn": [
+        "^build"
+      ],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.mocharc.cjs",
+        "$TURBO_ROOT$/.nycrc"
+      ],
+      "outputs": [
+        "coverage/**"
+      ]
+    },
+    "typecheck": {
+      "dependsOn": [
+        "^build"
+      ],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/tsconfig.base.json"
+      ],
+      "outputs": []
+    }
+  },
+  "agentGuidance": false
+}

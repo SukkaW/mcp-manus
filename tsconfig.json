@@ -1,0 +1,7 @@
+{
+  "references": [
+    { "path": "packages/manus-api" },
+    { "path": "packages/mcp-manus" }
+  ],
+  "files": []
+}
