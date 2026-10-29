@@ -56,11 +56,11 @@ describe('guidance', () => {
       // eslint-disable-next-line no-await-in-loop -- sequential reads keep the failure message on one file
       const text = await readFile(path.join(packageRoot(), prompts[i]), 'utf8');
       const block = SYSTEM_PROMPT_BLOCK.exec(text);
-      expect(block, prompts[i]).not.toEqual(null);
+      if (!block) throw new Error(`${prompts[i]} has no append_system_prompt block`);
       const embedded: string[] = [];
-      const lines = block![1].split('\n');
+      const lines = block[1].split('\n');
       for (let j = 0, jlen = lines.length; j < jlen; j++) if (lines[j]) embedded.push(lines[j].slice(2));
-      expect(embedded.join('\n'), prompts[i]).toEqual(INSTRUCTIONS);
+      if (embedded.join('\n') !== INSTRUCTIONS) throw new Error(`${prompts[i]} embeds a different L1 text than INSTRUCTIONS`);
     }
   });
 });

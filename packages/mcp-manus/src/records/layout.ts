@@ -65,6 +65,7 @@ export const TASK_FILES = {
   result: 'result.json',
   transcript: 'transcript.md',
   workspace: 'workspace',
+  worktree: 'worktree',
   outputs: 'outputs'
 } as const;
 
@@ -74,4 +75,12 @@ export function indexFile(paths: BridgePaths): string {
 
 export function locksDir(paths: BridgePaths): string {
   return path.join(paths.bridgeDir, 'locks');
+}
+
+export function auditDir(paths: BridgePaths): string {
+  return path.join(paths.bridgeDir, 'audit');
+}
+
+export function logsDir(paths: BridgePaths): string {
+  return path.join(paths.bridgeDir, 'logs');
 }

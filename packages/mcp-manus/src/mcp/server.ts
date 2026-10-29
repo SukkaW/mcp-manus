@@ -2,9 +2,10 @@ import { asyncNoop } from 'foxts/noop';
 import { McpServer } from '@modelcontextprotocol/server';
 import type { CallToolResult, ServerContext } from '@modelcontextprotocol/server';
 import { ManusApiError } from 'manus-api';
-import { BridgeError, catalog, confirmTask, createDelegation, downloadTask, getTask, replyToTask, startConfirm, startDelegation, startReply, stopTask, waitForTasks } from '../bridge/delegate';
+import { z } from 'zod';
+import { BridgeError, catalog, confirmTask, createDelegation, deleteTask, downloadTask, getTask, replyToTask, startConfirm, startDelegation, startReply, stopTask, waitForTasks } from '../bridge/delegate';
 import type { BridgeContext, StartedTurn, WaitControls } from '../bridge/delegate';
-import { confirmInputSchema, delegateInputSchema, downloadInputSchema, getInputSchema, helpInputSchema, replyInputSchema, stopInputSchema, waitInputSchema } from '../bridge/params';
+import { confirmInputSchema, delegateInputSchema, deleteInputSchema, downloadInputSchema, getInputSchema, helpInputSchema, replyInputSchema, stopInputSchema, waitInputSchema } from '../bridge/params';
 import { bridgeResultListSchema, bridgeResultSchema } from '../bridge/result';
 import { describeError } from '../errors';
 import { helpText, INSTRUCTIONS } from '../guidance';
@@ -34,11 +35,18 @@ function toolError(error: unknown): string {
   if (error instanceof ManusApiError) {
     if (error.status === 401) return `${describeError(error)} The configured API key was rejected; run \`mcp-manus doctor\`.`;
     if (error.status === 404) return `${describeError(error)} The task no longer exists in Manus.`;
+    if (error.status === 429) return `${describeError(error)} Manus is rate limiting this account; wait a minute before retrying, and keep fewer tasks in flight.`;
+    if (error.status >= 500) return `${describeError(error)} Manus returned a server error; retry in a few minutes. Running tasks are unaffected.`;
   }
   return describeError(error);
 }
 
 const waitSeconds = (bridge: BridgeContext, requested: number | undefined) => requested ?? bridge.config.defaults.wait_seconds;
+
+/** One run-log line per tool call (design D12): never the prompt, never a key. */
+function logCall(bridge: BridgeContext | undefined, tool: string, startedAt: number, outcome: string): void {
+  bridge?.log?.info(`${tool} ${outcome} in ${Date.now() - startedAt} ms`);
+}
 
 /**
  * 2026-07-28 requests carry the client identity in the lifted `_meta` envelope; the SDK types the
@@ -60,23 +68,34 @@ export function createServer(deps: ServerDeps): McpServer {
 
   const bridgeContext = (ctx: ServerContext): Promise<BridgeContext> => deps.getContext(clientInfoOf(ctx, server));
 
-  const run = async <T extends Record<string, unknown>>(ctx: ServerContext, fn: (bridge: BridgeContext, controls: Omit<WaitControls, 'waitSeconds'>) => Promise<T>): Promise<CallToolResult> => {
+  const run = async <T extends Record<string, unknown>>(tool: string, ctx: ServerContext, fn: (bridge: BridgeContext, controls: Omit<WaitControls, 'waitSeconds'>) => Promise<T>): Promise<CallToolResult> => {
+    const startedAt = Date.now();
+    let bridge: BridgeContext | undefined;
     try {
-      const bridge = await bridgeContext(ctx);
+      bridge = await bridgeContext(ctx);
       const value = await fn(bridge, { signal: ctx.mcpReq.signal, onProgress: progressReporter(ctx) });
+      logCall(bridge, tool, startedAt, `ok${typeof value.status === 'string' ? ` ${value.status}` : ''}${typeof value.task_id === 'string' ? ` ${value.task_id}` : ''}`);
       return toolResultOf(value);
     } catch (error) {
-      return { content: [{ type: 'text', text: toolError(error) }], isError: true };
+      const text = toolError(error);
+      bridge?.log?.error(`${tool} failed: ${text}`);
+      return { content: [{ type: 'text', text }], isError: true };
     }
   };
 
   /** The async path (design D3): open the turn, answer with a task handle, and let the client poll `tasks/get`. */
-  const runTask = async (ctx: ServerContext, start: (bridge: BridgeContext) => Promise<StartedTurn>): Promise<CallToolResult> => {
+  const runTask = async (tool: string, ctx: ServerContext, start: (bridge: BridgeContext) => Promise<StartedTurn>): Promise<CallToolResult> => {
+    const startedAt = Date.now();
+    let bridge: BridgeContext | undefined;
     try {
-      const started = await start(await bridgeContext(ctx));
+      bridge = await bridgeContext(ctx);
+      const started = await start(bridge);
+      logCall(bridge, tool, startedAt, `${started.settled ? 'settled' : 'task handle'} ${started.loaded.record.task_id ?? ''}`);
       return started.settled ? toolResultOf(started.settled) : taskHandle(started.loaded.record);
     } catch (error) {
-      return { content: [{ type: 'text', text: toolError(error) }], isError: true };
+      const text = toolError(error);
+      bridge?.log?.error(`${tool} failed: ${text}`);
+      return { content: [{ type: 'text', text }], isError: true };
     }
   };
 
@@ -86,8 +105,8 @@ export function createServer(deps: ServerDeps): McpServer {
     inputSchema: delegateInputSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
   }, (input, ctx) => (clientWantsTask(ctx)
-    ? runTask(ctx, (bridge) => startDelegation(bridge, input))
-    : run(ctx, (bridge, controls) => createDelegation(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
+    ? runTask('manus_delegate', ctx, (bridge) => startDelegation(bridge, input))
+    : run('manus_delegate', ctx, (bridge, controls) => createDelegation(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
 
   server.registerTool('manus_wait', {
     title: 'Wait for Manus tasks',
@@ -95,7 +114,7 @@ export function createServer(deps: ServerDeps): McpServer {
     inputSchema: waitInputSchema,
     outputSchema: bridgeResultListSchema,
     annotations: { readOnlyHint: true, openWorldHint: true }
-  }, (input, ctx) => run(ctx, async (bridge, controls) => ({
+  }, (input, ctx) => run('manus_wait', ctx, async (bridge, controls) => ({
     results: await waitForTasks(bridge, input.task_ids, input.mode, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })
   })));
 
@@ -105,7 +124,7 @@ export function createServer(deps: ServerDeps): McpServer {
     inputSchema: getInputSchema,
     outputSchema: bridgeResultSchema,
     annotations: { readOnlyHint: true, openWorldHint: true }
-  }, (input, ctx) => run(ctx, (bridge) => getTask(bridge, input.task_id, input.detail)));
+  }, (input, ctx) => run('manus_get', ctx, (bridge) => getTask(bridge, input.task_id, input.detail)));
 
   server.registerTool('manus_reply', {
     title: 'Reply to Manus',
@@ -113,8 +132,8 @@ export function createServer(deps: ServerDeps): McpServer {
     inputSchema: replyInputSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
   }, (input, ctx) => (clientWantsTask(ctx)
-    ? runTask(ctx, (bridge) => startReply(bridge, input))
-    : run(ctx, (bridge, controls) => replyToTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
+    ? runTask('manus_reply', ctx, (bridge) => startReply(bridge, input))
+    : run('manus_reply', ctx, (bridge, controls) => replyToTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
 
   server.registerTool('manus_confirm', {
     title: 'Confirm a Manus action',
@@ -122,8 +141,8 @@ export function createServer(deps: ServerDeps): McpServer {
     inputSchema: confirmInputSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
   }, (input, ctx) => (clientWantsTask(ctx)
-    ? runTask(ctx, (bridge) => startConfirm(bridge, input))
-    : run(ctx, (bridge, controls) => confirmTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
+    ? runTask('manus_confirm', ctx, (bridge) => startConfirm(bridge, input))
+    : run('manus_confirm', ctx, (bridge, controls) => confirmTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
 
   server.registerTool('manus_stop', {
     title: 'Stop a Manus task',
@@ -131,7 +150,15 @@ export function createServer(deps: ServerDeps): McpServer {
     inputSchema: stopInputSchema,
     outputSchema: bridgeResultSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
-  }, (input, ctx) => run(ctx, (bridge) => stopTask(bridge, input.task_id)));
+  }, (input, ctx) => run('manus_stop', ctx, (bridge) => stopTask(bridge, input.task_id)));
+
+  server.registerTool('manus_delete', {
+    title: 'Delete a Manus task',
+    description: 'Remove a finished task from Manus so the task list stays clean, once its result has been read and recorded. The local record under task_dir stays. Irreversible in Manus; a task that is already gone counts as deleted.',
+    inputSchema: deleteInputSchema,
+    outputSchema: z.object({ task_id: z.string(), deleted: z.boolean(), already_gone: z.boolean(), task_dir: z.string() }),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }
+  }, (input, ctx) => run('manus_delete', ctx, (bridge) => deleteTask(bridge, input.task_id)));
 
   server.registerTool('manus_download', {
     title: 'Download Manus artifacts',
@@ -139,7 +166,7 @@ export function createServer(deps: ServerDeps): McpServer {
     inputSchema: downloadInputSchema,
     outputSchema: bridgeResultSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
-  }, (input, ctx) => run(ctx, (bridge) => downloadTask(bridge, input)));
+  }, (input, ctx) => run('manus_download', ctx, (bridge) => downloadTask(bridge, input)));
 
   server.registerTool('manus_help', {
     title: 'Manus guide and catalog',
@@ -154,7 +181,7 @@ export function createServer(deps: ServerDeps): McpServer {
         return { content: [{ type: 'text', text: describeError(error) }], isError: true };
       }
     }
-    return run(ctx, async (bridge) => {
+    return run('manus_help', ctx, async (bridge) => {
       const result = await catalog(bridge);
       return { ...result, agent_profiles: [...result.agent_profiles], efforts: [...result.efforts] };
     });

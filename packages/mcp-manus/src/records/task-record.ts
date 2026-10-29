@@ -52,9 +52,11 @@ export interface TaskRecord {
   client: { name: ClientName, version: string | null },
   created_at: string,
   target: 'local' | 'sandbox',
-  /** null means the task's own `workspace/`. */
+  /** null means the task's own `workspace/`, or `worktree/` when `worktree` is set. */
   working_directory: string | null,
-  isolation: 'shared',
+  isolation: 'shared' | 'worktree',
+  /** `isolation=worktree`: the source repository and the branch `manus/<short_id>` checked out in `worktree/` (design D14.5). */
+  worktree: { repo: string, branch: string } | null,
   agent_profile: { requested: AgentProfile, actual: AgentProfile | null },
   effort: { requested: AgentEffort | null, actual: AgentEffort | null },
   /** The caller's `output_schema`, re-sent with every follow-up turn (design D9). */
@@ -64,6 +66,8 @@ export interface TaskRecord {
   turn: TaskTurn | null,
   status: TaskRecordStatus,
   last_synced_at: string | null,
+  /** Set by `manus_delete`: the task is gone from Manus, the local record stays (design D8). */
+  deleted_at: string | null,
   /** ID of the newest event in `.raw/messages.jsonl`. */
   event_cursor: string | null,
   error: string | null
@@ -98,17 +102,19 @@ export async function createTaskDirectory(paths: BridgePaths, client: ClientName
   throw new Error(`Could not allocate a task directory under ${monthDir}`);
 }
 
-export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'attachments' | 'outputs' | 'turn' | 'status' | 'last_synced_at' | 'event_cursor' | 'error'>): TaskRecord {
+export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'worktree' | 'attachments' | 'outputs' | 'turn' | 'status' | 'last_synced_at' | 'deleted_at' | 'event_cursor' | 'error'>): TaskRecord {
   return {
     layout_version: LAYOUT_VERSION,
     ...init,
     task_id: null,
     task_url: null,
+    worktree: null,
     attachments: [],
     outputs: null,
     turn: null,
     status: 'creating',
     last_synced_at: null,
+    deleted_at: null,
     event_cursor: null,
     error: null
   };
@@ -123,12 +129,54 @@ export function writeTaskRecord(dir: string, record: TaskRecord): Promise<void> 
   return writeFile(path.join(dir, TASK_FILES.record), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
 }
 
-type StoredRecord = Omit<TaskRecord, 'attachments' | 'outputs' | 'turn'> & Partial<Pick<TaskRecord, 'attachments' | 'outputs' | 'turn'>>;
+type StoredRecord = Omit<TaskRecord, 'worktree' | 'attachments' | 'outputs' | 'turn' | 'deleted_at'> & Partial<Pick<TaskRecord, 'worktree' | 'attachments' | 'outputs' | 'turn' | 'deleted_at'>>;
 
-/** Records written before the async path and downloads existed lack the three newer fields. */
+/** Records written before the async path, downloads, worktrees and deletion existed lack the newer fields. */
 export async function readTaskRecord(dir: string): Promise<TaskRecord> {
   const stored = JSON.parse(await readFile(path.join(dir, TASK_FILES.record), 'utf8')) as StoredRecord;
-  return { ...stored, attachments: stored.attachments ?? [], outputs: stored.outputs ?? null, turn: stored.turn ?? null };
+  return { ...stored, worktree: stored.worktree ?? null, attachments: stored.attachments ?? [], outputs: stored.outputs ?? null, turn: stored.turn ?? null, deleted_at: stored.deleted_at ?? null };
+}
+
+/** Where Manus works for a local task: the caller's directory, the task's worktree, or its own workspace (design D14.5). */
+export function localWorkingDirectory(dir: string, record: TaskRecord): string {
+  if (record.worktree) return path.join(dir, TASK_FILES.worktree);
+  return record.working_directory ?? path.join(dir, TASK_FILES.workspace);
+}
+
+export interface ListedTask {
+  dir: string,
+  record: TaskRecord
+}
+
+/** Every task directory under `Tasks/`, newest first by `created_at`. Directories without a readable `task.json` are skipped. */
+export async function listTasks(paths: BridgePaths): Promise<ListedTask[]> {
+  let months: string[];
+  try {
+    months = await readdir(paths.tasksDir);
+  } catch {
+    return [];
+  }
+  const tasks: ListedTask[] = [];
+  for (let m = 0, mlen = months.length; m < mlen; m++) {
+    const monthDir = path.join(paths.tasksDir, months[m]);
+    let names: string[];
+    try {
+      // eslint-disable-next-line no-await-in-loop -- sequential scan
+      names = await readdir(monthDir);
+    } catch {
+      continue;
+    }
+    for (let n = 0, nlen = names.length; n < nlen; n++) {
+      const dir = path.join(monthDir, names[n]);
+      try {
+        // eslint-disable-next-line no-await-in-loop -- sequential scan
+        tasks.push({ dir, record: await readTaskRecord(dir) });
+      } catch {
+        // not a task directory
+      }
+    }
+  }
+  return tasks.sort((a, b) => (a.record.created_at < b.record.created_at ? 1 : -1));
 }
 
 export async function readRawEvents(dir: string): Promise<TaskEvent[]> {
@@ -181,7 +229,7 @@ export async function writeTaskOutputs(dir: string, outputs: TaskOutputs): Promi
   await writeFile(path.join(dir, TASK_FILES.transcript), outputs.transcript, { mode: 0o600 });
 }
 
-interface IndexEntry {
+export interface IndexEntry {
   task_id: string,
   /** Relative to the root directory, so the root can move (design D14.4). */
   dir: string,
@@ -193,7 +241,7 @@ export async function appendIndex(paths: BridgePaths, entry: IndexEntry): Promis
   await appendFile(indexFile(paths), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
 }
 
-async function readIndex(paths: BridgePaths): Promise<IndexEntry[]> {
+export async function readIndex(paths: BridgePaths): Promise<IndexEntry[]> {
   let text: string;
   try {
     text = await readFile(indexFile(paths), 'utf8');

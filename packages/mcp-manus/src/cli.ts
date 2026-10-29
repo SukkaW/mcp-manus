@@ -1,10 +1,13 @@
-import { parseArgs } from 'node:util';
 import { extractErrorMessage } from 'foxts/extract-error-message';
+import { runClean } from './commands/clean';
 import { runDoctor } from './commands/doctor';
 import { runHelp } from './commands/help';
 import { runInstall } from './commands/install';
+import { runList } from './commands/list';
 import { runMcp } from './commands/mcp';
 import { runSetup } from './commands/setup';
+import { runSync } from './commands/sync';
+import { runGet, runReply, runRun } from './commands/task';
 import { HELP_TOPICS } from './guidance';
 
 interface Command {
@@ -18,7 +21,7 @@ const COMMANDS: Record<string, Command> = {
     summary: 'Configure the API key source, device ID, defaults and the Manus Project',
     usage: `Usage: mcp-manus setup
 
-Interactive. Chooses the API key source (macOS Keychain or 1Password), reads the Manus Desktop device ID for local tasks, sets the default target, agent profile and effort, and creates or reuses the "Agent Delegations" Manus Project that delegated tasks run in. Writes <root>/.bridge/config.json; the key itself is never stored there. Safe to re-run: current values are the defaults.`
+Interactive. Chooses the API key source (macOS Keychain or 1Password), reads the Manus Desktop device ID for local tasks, sets the default target, agent profile and effort, and creates or reuses the "Manus MCP Agent Delegations" Manus Project that delegated tasks run in. Writes <root>/.bridge/config.json; the key itself is never stored there. Safe to re-run: current values are the defaults.`
   },
   doctor: {
     summary: 'Check the configuration, credentials and API access',
@@ -49,6 +52,42 @@ The text topics are the manus-delegate skill; the manus_help MCP tool returns th
     usage: `Usage: mcp-manus mcp
 
 Runs the stdio MCP server. Hosts start it from their MCP configuration (see \`mcp-manus install\`); it reads the config and the API key on the first tool call, so \`mcp-manus setup\` takes effect without restarting the host.`
+  },
+  list: {
+    summary: 'List the tasks recorded under the root directory',
+    usage: `Usage: mcp-manus list [--status <status>] [--since <Nd|Nh>]
+
+One row per task directory, newest first: created, client, status, profile, title, task_id, directory. --status keeps one status (running, needs_input, needs_confirmation, needs_takeover, completed, failed, stopped, creating, create_failed); --since keeps tasks created in the last N days or hours.`
+  },
+  sync: {
+    summary: 'Refresh local task records from the Manus API',
+    usage: `Usage: mcp-manus sync <task_id> | --running
+
+Fetches the task's current state and events, updates task.json and, once the task has ended, writes report.md, result.json and transcript.md, exactly like the manus_get tool. --running does this for every recorded task whose status is still running or waiting. Needs the configured API key.`
+  },
+  clean: {
+    summary: 'Move finished task directories to the Trash',
+    usage: `Usage: mcp-manus clean --older-than <Nd|Nh> [--yes]
+
+Lists finished tasks (completed, failed, stopped, create_failed) whose last sync is older than the given age, with their sizes. With --yes each one is moved to ~/.Trash; a task with a git worktree has it removed first, and is skipped when the worktree holds uncommitted changes. Directories you passed as working_directory are never touched.`
+  },
+  run: {
+    summary: 'Start a task from the terminal (debugging)',
+    usage: `Usage: mcp-manus run --prompt <text> [--title <t>] [--target local|sandbox] [--dir <abs path>] [--isolation shared|worktree] [--profile lite|standard|max] [--effort medium|high|extra|ultra] [--attach <abs path>]... [--wait <seconds>]
+
+Same as the manus_delegate tool, with the result printed as JSON. Exits 1 when the task failed. The task is titled [CLI] and recorded like any other.`
+  },
+  get: {
+    summary: 'Print a task\'s current result (debugging)',
+    usage: `Usage: mcp-manus get <task_id> [--full]
+
+Same as the manus_get tool: refreshes the record and prints the result as JSON; --full adds the complete final message.`
+  },
+  reply: {
+    summary: 'Answer a question or send a follow-up (debugging)',
+    usage: `Usage: mcp-manus reply <task_id> <message> [--wait <seconds>]
+
+Same as the manus_reply tool: sends the message to the task, waits, and prints the result as JSON.`
   }
 };
 
@@ -65,24 +104,26 @@ Environment:
   MANUS_DEVICE_ID   Override the configured device ID
 `;
 
-type ParsedArgs = { command: string | undefined, args: string[], help: boolean } | { error: string };
+const HELP_FLAGS = new Set(['--help', '-h']);
 
-function parse(argv: readonly string[]): ParsedArgs {
-  try {
-    const { values, positionals } = parseArgs({ args: [...argv], allowPositionals: true, options: { help: { type: 'boolean', short: 'h' } } });
-    return { command: positionals.at(0), args: positionals.slice(1), help: values.help === true };
-  } catch (error) {
-    return { error: extractErrorMessage(error) ?? 'Invalid arguments' };
+/** The command is the first bare word; everything else goes to the command, which parses its own options. */
+function parse(argv: readonly string[]): { command: string | undefined, args: string[], help: boolean } {
+  const command = argv.find((arg) => arg[0] !== '-');
+  const args: string[] = [];
+  let help = false;
+  let commandSeen = false;
+  for (let i = 0, len = argv.length; i < len; i++) {
+    if (HELP_FLAGS.has(argv[i])) help = true;
+    else if (!commandSeen && argv[i] === command) commandSeen = true;
+    else args.push(argv[i]);
   }
+  return { command, args, help };
 }
+
+const NO_ARGUMENTS = new Set(['setup', 'doctor', 'install', 'mcp']);
 
 export async function runCli(argv: readonly string[]): Promise<number> {
   const parsed = parse(argv);
-  if ('error' in parsed) {
-    console.error(parsed.error);
-    console.error(USAGE);
-    return 1;
-  }
 
   if (parsed.help && parsed.command !== undefined && Object.hasOwn(COMMANDS, parsed.command)) {
     console.log(COMMANDS[parsed.command].usage);
@@ -92,24 +133,47 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     console.log(USAGE);
     return 0;
   }
+  if (parsed.command !== undefined && NO_ARGUMENTS.has(parsed.command) && parsed.args.length > 0) {
+    console.error(`mcp-manus ${parsed.command} takes no arguments.\n`);
+    console.error(COMMANDS[parsed.command].usage);
+    return 1;
+  }
 
-  switch (parsed.command) {
-    case 'setup':
-      return runSetup();
-    case 'doctor':
-      return runDoctor();
-    case 'install':
-      return runInstall();
-    case 'help':
-      return runHelp(parsed.args[0]);
-    case 'mcp':
-      return runMcp();
-    case undefined:
-      console.error(USAGE);
-      return 1;
-    default:
-      console.error(`Unknown command "${parsed.command}".\n`);
-      console.error(USAGE);
-      return 1;
+  try {
+    switch (parsed.command) {
+      case 'setup':
+        return await runSetup();
+      case 'doctor':
+        return await runDoctor();
+      case 'install':
+        return await runInstall();
+      case 'help':
+        return await runHelp(parsed.args[0]);
+      case 'list':
+        return await runList(parsed.args);
+      case 'sync':
+        return await runSync(parsed.args);
+      case 'clean':
+        return await runClean(parsed.args);
+      case 'run':
+        return await runRun(parsed.args);
+      case 'get':
+        return await runGet(parsed.args);
+      case 'reply':
+        return await runReply(parsed.args);
+      case 'mcp':
+        return await runMcp();
+      case undefined:
+        console.error(USAGE);
+        return 1;
+      default:
+        console.error(`Unknown command "${parsed.command}".\n`);
+        console.error(USAGE);
+        return 1;
+    }
+  } catch (error) {
+    // Every command fails with one line and exit 1; stack traces stay out of the terminal.
+    console.error(extractErrorMessage(error) ?? 'Unknown error');
+    return 1;
   }
 }

@@ -1,21 +1,28 @@
 /* eslint-disable no-console -- CLI output */
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
 import process from 'node:process';
 import { appendArrayInPlace } from 'foxts/append-array-in-place';
 import { ManusClient } from 'manus-api';
-import { ConfigError, loadConfig, resolveDeviceId } from '../config/config';
+import { listWorktrees } from '../bridge/worktree';
+import { ConfigError, LAYOUT_VERSION, loadConfig, resolveDeviceId } from '../config/config';
 import type { BridgeConfig } from '../config/config';
 import { readDesktopDeviceId } from '../config/device';
 import { resolvePaths } from '../config/paths';
 import type { BridgePaths } from '../config/paths';
 import { createCredentialProvider } from '../credentials';
 import type { CredentialProvider } from '../credentials';
+import { defaultExecFile } from '../credentials/exec';
+import type { ExecFile } from '../credentials/exec';
 import { findOp, listOpAccounts, matchesOpAccount, opVersion } from '../credentials/onepassword';
 import { describeError } from '../errors';
+import { directorySize, formatBytes } from '../records/size';
+import { listTasks, readIndex } from '../records/task-record';
+import type { ListedTask } from '../records/task-record';
 
 type Level = 'ok' | 'warn' | 'fail' | 'skip';
 
-interface Check {
+export interface Check {
   name: string,
   level: Level,
   detail: string
@@ -100,6 +107,88 @@ function print(checks: Check[]): void {
   }
 }
 
+/** `layout.json` must match the code (design D14.1); a newer layout means a newer mcp-manus wrote here. */
+export async function checkLayout(paths: BridgePaths): Promise<Check> {
+  try {
+    const { layout_version } = JSON.parse(await readFile(paths.layoutFile, 'utf8')) as { layout_version?: number };
+    return layout_version === LAYOUT_VERSION
+      ? { name: 'Layout', level: 'ok', detail: `version ${layout_version}` }
+      : { name: 'Layout', level: 'fail', detail: `${paths.layoutFile} says version ${layout_version}, this mcp-manus writes version ${LAYOUT_VERSION}` };
+  } catch (error) {
+    return { name: 'Layout', level: 'warn', detail: `${paths.layoutFile} unreadable: ${describeError(error)}` };
+  }
+}
+
+/** Index entries pointing nowhere are harmless (lookups fall back to a scan); tasks missing from the index slow lookups down. */
+export async function checkIndex(paths: BridgePaths, tasks: readonly ListedTask[]): Promise<Check> {
+  const entries = await readIndex(paths);
+  const dirs = new Set(tasks.map((task) => path.relative(paths.root, task.dir)));
+  const indexed = new Set(entries.map((entry) => entry.dir));
+  const dangling = entries.filter((entry) => !dirs.has(entry.dir)).length;
+  const missing = tasks.filter((task) => task.record.task_id !== null && !indexed.has(path.relative(paths.root, task.dir))).length;
+  if (dangling === 0 && missing === 0) return { name: 'Index', level: 'ok', detail: `${entries.length} entries, ${tasks.length} task directories` };
+  return { name: 'Index', level: 'warn', detail: `${dangling} entries point at deleted directories, ${missing} task directories are not indexed (lookups fall back to scanning)` };
+}
+
+/** Worktrees whose directory went away (Finder delete) leave stale entries behind in the source repository (design D14.9). */
+export async function checkWorktrees(tasks: readonly ListedTask[], execFile: ExecFile = defaultExecFile): Promise<Check> {
+  const repos = new Set<string>();
+  for (let i = 0, len = tasks.length; i < len; i++) {
+    const { worktree } = tasks[i].record;
+    if (worktree) repos.add(worktree.repo);
+  }
+  if (repos.size === 0) return { name: 'Worktrees', level: 'ok', detail: 'none recorded' };
+  const stale: string[] = [];
+  for (const repo of repos) {
+    try {
+      // eslint-disable-next-line no-await-in-loop -- one git call per repository
+      const entries = await listWorktrees(repo, execFile);
+      if (entries.some((entry) => entry.prunable)) stale.push(repo);
+    } catch (error) {
+      stale.push(`${repo} (${describeError(error)})`);
+    }
+  }
+  return stale.length === 0
+    ? { name: 'Worktrees', level: 'ok', detail: `${repos.size} repositories, no stale entries` }
+    : { name: 'Worktrees', level: 'warn', detail: `stale worktree entries; run \`git worktree prune\` in: ${stale.join(', ')}` };
+}
+
+const SIZE_WARN_BYTES = 5 * 1024 * 1024 * 1024;
+
+export async function checkSize(paths: BridgePaths): Promise<Check> {
+  const bytes = await directorySize(paths.root);
+  return bytes > SIZE_WARN_BYTES
+    ? { name: 'Size', level: 'warn', detail: `${formatBytes(bytes)} under ${paths.root}; run \`mcp-manus clean --older-than 30d\`` }
+    : { name: 'Size', level: 'ok', detail: formatBytes(bytes) };
+}
+
+const MANUS_IGNORE_SAMPLE = 50;
+const TRAILING_SLASH = /\/$/;
+
+/** Manus writes `.manus/` into the working directory (P0 T5); repositories handed to it should ignore that folder. */
+export async function checkManusIgnore(tasks: readonly ListedTask[]): Promise<Check> {
+  const repos = new Set<string>();
+  const unignored: string[] = [];
+  for (let i = 0, len = tasks.length; i < len && repos.size < MANUS_IGNORE_SAMPLE; i++) {
+    const { record } = tasks[i];
+    const dir = record.worktree?.repo ?? record.working_directory;
+    if (!dir || repos.has(dir)) continue;
+    repos.add(dir);
+    try {
+      // eslint-disable-next-line no-await-in-loop -- a few stats per repository
+      await stat(path.join(dir, '.git'));
+      // eslint-disable-next-line no-await-in-loop -- see above
+      const ignore = await readFile(path.join(dir, '.gitignore'), 'utf8').catch(() => '');
+      if (!ignore.split('\n').some((line) => line.trim().replace(TRAILING_SLASH, '') === '.manus')) unignored.push(dir);
+    } catch {
+      // not a repository, or gone
+    }
+  }
+  return unignored.length === 0
+    ? { name: '.manus ignore', level: 'ok', detail: repos.size === 0 ? 'no caller directories recorded' : `${repos.size} directories checked` }
+    : { name: '.manus ignore', level: 'warn', detail: `add \`.manus/\` to .gitignore in: ${unignored.join(', ')}` };
+}
+
 export async function runDoctor(env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const paths = resolvePaths(env);
   const checks: Check[] = [await checkRoot(paths)];
@@ -116,7 +205,7 @@ export async function runDoctor(env: NodeJS.ProcessEnv = process.env): Promise<n
     print(checks);
     return 1;
   }
-  checks.push({ name: 'Config', level: 'ok', detail: `${paths.configFile} (version ${config.version})` });
+  checks.push({ name: 'Config', level: 'ok', detail: `${paths.configFile} (version ${config.version})` }, await checkLayout(paths));
 
   const provider = createCredentialProvider(config.credentials, { env });
   if (provider.source === 'env') {
@@ -165,6 +254,9 @@ export async function runDoctor(env: NodeJS.ProcessEnv = process.env): Promise<n
   }
 
   checks.push({ name: 'Local control grant', level: 'skip', detail: 'verified by the first local task; HTTP 403 permission_denied means the API key has no remote-control grant in Manus Desktop' });
+
+  const tasks = await listTasks(paths);
+  appendArrayInPlace(checks, [await checkIndex(paths, tasks), await checkWorktrees(tasks), await checkManusIgnore(tasks), await checkSize(paths)]);
 
   print(checks);
   return checks.some((check) => check.level === 'fail') ? 1 : 0;

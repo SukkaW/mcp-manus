@@ -1,10 +1,14 @@
 /* eslint-disable no-console -- CLI output */
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import process, { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
+import { writeFile } from 'atomically';
 import { AGENT_EFFORTS, AGENT_PROFILES, ManusClient } from 'manus-api';
 import { defaultConfig, loadConfig, saveConfig } from '../config/config';
 import { readDesktopDeviceId } from '../config/device';
 import { resolvePaths } from '../config/paths';
+import type { BridgePaths } from '../config/paths';
 import { createCredentialProvider } from '../credentials';
 import { findOp, listOpAccounts } from '../credentials/onepassword';
 import { describeError } from '../errors';
@@ -14,6 +18,28 @@ async function createProject(client: ManusClient): Promise<string> {
   const { project } = await client.projectCreate({ name: PROJECT_NAME, instruction: PROJECT_INSTRUCTION });
   console.log(`Created Manus Project "${PROJECT_NAME}" (${project.id})`);
   return project.id;
+}
+
+const ROOT_README = `# Manus MCP
+
+Files kept by mcp-manus, the bridge between Claude Code or Codex and Manus.
+
+- \`Tasks/<year-month>/<task>/\`: one folder per delegated task. \`task.json\` holds the metadata, \`report.md\` the final report, \`result.json\` the structured result, \`transcript.md\` the whole conversation. Local tasks work in \`workspace/\` or \`worktree/\` when no directory was given; sandbox tasks download their files into \`outputs/\`.
+- \`.bridge/\`: configuration (\`config.json\`, which never holds the API key), the task index, the audit log, run logs kept for 14 days, and lock files. Managed by mcp-manus.
+
+Any task folder can be deleted; the task itself stays in Manus. \`mcp-manus list\` shows the tasks recorded here, \`mcp-manus clean --older-than 30d\` lists finished tasks older than 30 days and moves them to the Trash with \`--yes\`, and \`mcp-manus doctor\` checks this directory.
+`;
+
+/** Written once; the user may edit it afterwards (design D14.1). */
+export async function ensureRootReadme(paths: BridgePaths): Promise<boolean> {
+  const file = path.join(paths.root, 'README.md');
+  try {
+    await stat(file);
+    return false;
+  } catch {
+    await writeFile(file, ROOT_README, { mode: 0o600 });
+    return true;
+  }
 }
 
 /** Interactive first-time configuration (design D15.3 and 6.3). Reads the key once to validate it; never prints or stores it. */
@@ -123,6 +149,7 @@ export async function runSetup(env: NodeJS.ProcessEnv = process.env): Promise<nu
     }
 
     await saveConfig(paths, config);
+    await ensureRootReadme(paths);
     console.log(`Saved ${paths.configFile}`);
     console.log('Next: run `mcp-manus doctor`.');
     return 0;

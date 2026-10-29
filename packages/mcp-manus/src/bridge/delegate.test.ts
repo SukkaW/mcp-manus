@@ -1,6 +1,9 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { execFile as execFileCb } from 'node:child_process';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
+import { promisify } from 'node:util';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
 import { ManusClient } from 'manus-api';
@@ -12,6 +15,7 @@ import type { BridgeContext } from './delegate';
 import { TASK_FILES } from '../records/layout';
 
 const DEVICE_ID = '8106ee70-0000-0000-0000-000000000000';
+const execFile = promisify(execFileCb);
 
 function createContext(root: string, fake: FakeManus, options: { deviceId?: string | null, maxChars?: number } = {}): BridgeContext {
   const config = defaultConfig();
@@ -98,11 +102,42 @@ describe('bridge/delegate', () => {
     expect((create.body!.execution_environment as { working_directory: string }).working_directory).toEqual(real);
   });
 
+  it('runs isolation=worktree in a git worktree on a manus/<id> branch and audits the creation', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    const repo = path.join(root, 'repo');
+    await mkdir(path.join(repo, 'src'), { recursive: true });
+    const git = (...args: string[]) => execFile('git', ['-C', repo, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } });
+    await git('init', '-q', '-b', 'main');
+    await git('config', 'user.email', 'test@example.com');
+    await git('config', 'user.name', 'Test');
+    await writeFile(path.join(repo, 'src', 'a.txt'), 'a\n');
+    await git('add', '.');
+    await git('commit', '-q', '-m', 'init');
+
+    const result = await createDelegation(ctx, { prompt: 'Refactor', working_directory: path.join(repo, 'src'), isolation: 'worktree' }, { waitSeconds: 0 });
+    const worktree = path.join(result.task_dir, TASK_FILES.worktree);
+    expect(result.working_directory).toEqual(worktree);
+    expect(await readFile(path.join(worktree, 'src', 'a.txt'), 'utf8')).toEqual('a\n');
+    const create = fake.requests.find((request) => request.pathname === '/v2/task.create')!;
+    expect((create.body!.execution_environment as { working_directory: string }).working_directory).toEqual(await realpath(worktree));
+    const record = JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.record), 'utf8')) as { isolation: string, working_directory: string | null, worktree: { repo: string, branch: string } };
+    expect(record.isolation).toEqual('worktree');
+    expect(record.working_directory).toEqual(null);
+    expect(record.worktree).toEqual({ repo: await realpath(repo), branch: `manus/${path.basename(result.task_dir).split('_').at(-1)}` });
+
+    const auditFiles = await readdir(path.join(root, '.bridge', 'audit'));
+    const audit = (await readFile(path.join(root, '.bridge', 'audit', auditFiles[0]), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { action: string, task_id: string, title: string });
+    expect(audit.at(-1)).toEqual({ ...audit.at(-1), action: 'task.create', task_id: result.task_id, title: 'Refactor' });
+    await rejects(createDelegation(ctx, { prompt: 'x', working_directory: root, isolation: 'worktree' }, { waitSeconds: 0 }), 'inside a git repository');
+  });
+
   it('rejects invalid parameter combinations before calling the API', async () => {
     const fake = new FakeManus();
     const ctx = createContext(root, fake);
     await rejects(createDelegation(ctx, { prompt: 'x', target: 'sandbox', working_directory: root }, { waitSeconds: 0 }), 'Sandbox tasks cannot use');
-    await rejects(createDelegation(ctx, { prompt: 'x', isolation: 'worktree' }, { waitSeconds: 0 }), 'worktree');
+    await rejects(createDelegation(ctx, { prompt: 'x', isolation: 'worktree' }, { waitSeconds: 0 }), 'needs target=local and a working_directory');
+    await rejects(createDelegation(ctx, { prompt: 'x', target: 'sandbox', isolation: 'worktree' }, { waitSeconds: 0 }), 'needs target=local');
     await rejects(createDelegation(ctx, { prompt: 'x', agent_profile: 'lite', effort: 'high' }, { waitSeconds: 0 }), 'only applies to the "max" profile');
     await rejects(createDelegation(ctx, { prompt: 'x', working_directory: 'relative/dir' }, { waitSeconds: 0 }), 'absolute path');
     await rejects(createDelegation(ctx, { prompt: 'x', working_directory: path.join(root, 'missing') }, { waitSeconds: 0 }), 'does not exist');

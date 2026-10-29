@@ -13,10 +13,14 @@ import { localIsoString, TASK_FILES } from '../records/layout';
 import type { ClientName } from '../records/layout';
 import { renderReport, renderTranscript } from '../records/render';
 import {
-  appendIndex, createTaskDirectory, currentTurn, findTaskDir, mergeNewEvents, newTaskRecord, readRawEvents, readTaskRecord,
+  appendIndex, createTaskDirectory, currentTurn, findTaskDir, localWorkingDirectory, mergeNewEvents, newTaskRecord, readRawEvents, readTaskRecord,
   withTaskLock, writeTaskOutputs, writeTaskRecord
 } from '../records/task-record';
 import type { TaskRecord, TaskTurn } from '../records/task-record';
+import { appendAudit } from '../records/audit';
+import type { AuditAction } from '../records/audit';
+import type { Logger } from '../records/logs';
+import type { ExecFile } from '../credentials/exec';
 import { resolveAttachments, uploadAttachments, withFileParts, withLocalPaths } from './attachments';
 import type { ResolvedAttachment } from './attachments';
 import { autoDownload, downloadArtifacts, localPathOf, safeFileName } from './downloads';
@@ -29,6 +33,7 @@ import type { WaitForTaskOptions } from './poll';
 import { capResult, nextHint } from './result';
 import type { BridgeResult, Pending } from './result';
 import { classifyWaiting, deriveStatus, latestErrorText } from './status';
+import { addWorktree, repoRoot } from './worktree';
 
 export { BridgeError };
 
@@ -41,6 +46,10 @@ export interface BridgeContext {
   clientVersion: string | null,
   /** Title prefix, e.g. `Claude` (design D12). */
   clientLabel: string,
+  /** Run log under `.bridge/logs/`; absent in tests. */
+  log?: Logger,
+  /** Runs `git` for worktrees; injected by tests. */
+  execFile?: ExecFile,
   /** Injected by tests to run the wait loop against a fake clock. */
   timers?: Pick<WaitForTaskOptions, 'now' | 'sleep'>
 }
@@ -85,6 +94,8 @@ async function attachFiles(ctx: BridgeContext, target: 'local' | 'sandbox', prom
 function firstLine(text: string): string {
   return (FIRST_LINE.exec(text)?.[0] ?? '').trim() || 'Untitled task';
 }
+
+const audit = (ctx: BridgeContext, action: AuditAction, record: TaskRecord) => appendAudit(ctx.paths, ctx.clientLabel, action, record);
 
 /**
  * Validates a caller-supplied directory and returns its real path. Manus Desktop rejected a task
@@ -219,7 +230,7 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
     task_url: record.task_url ?? task.task_url ?? null,
     task_dir: dir,
     target: record.target,
-    working_directory: record.target === 'local' ? (record.working_directory ?? path.join(dir, TASK_FILES.workspace)) : null,
+    working_directory: record.target === 'local' ? localWorkingDirectory(dir, record) : null,
     agent_profile: actual?.agent_profile ?? record.agent_profile.requested,
     effort: actual ? (actual.effort ?? null) : record.effort.requested,
     summary,
@@ -326,17 +337,19 @@ function describeCreateFailure(error: unknown, target: 'local' | 'sandbox'): Bri
 
 /** Creates the task and its local record without waiting for it. */
 export async function startDelegation(ctx: BridgeContext, input: DelegateInput): Promise<StartedTurn> {
-  if ((input.isolation ?? ctx.config.defaults.isolation) === 'worktree') {
-    throw new BridgeError('isolation=worktree is not available in this version; use shared.');
-  }
+  const isolation = input.isolation ?? ctx.config.defaults.isolation;
   const target = input.target ?? ctx.config.defaults.target;
   if (target === 'sandbox' && input.working_directory !== undefined) {
     throw new BridgeError('Sandbox tasks cannot use a local working_directory. Drop working_directory, or use target=local.');
+  }
+  if (isolation === 'worktree' && (target !== 'local' || input.working_directory === undefined)) {
+    throw new BridgeError('isolation=worktree needs target=local and a working_directory inside a git repository.');
   }
   if (input.output_schema && schemaDepth(input.output_schema) > MAX_RESULT_SCHEMA_DEPTH) {
     throw new BridgeError(`output_schema nests ${schemaDepth(input.output_schema)} levels; at most ${MAX_RESULT_SCHEMA_DEPTH} are allowed because the bridge wraps it in one more object.`);
   }
   const providedDirectory = input.working_directory === undefined ? null : await resolveDirectory(input.working_directory, 'working_directory');
+  const repo = isolation === 'worktree' ? await repoRoot(providedDirectory!, ctx.execFile) : null;
   const files = await resolveAttachments(input.attachments ?? []);
 
   const deviceId = target === 'local' ? resolveDeviceId(ctx.config, ctx.env) : null;
@@ -355,9 +368,25 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
 
   const title = input.title ?? firstLine(input.prompt);
   const taskDir = await createTaskDirectory(ctx.paths, ctx.clientName, title);
+  const record = newTaskRecord({
+    short_id: taskDir.shortId,
+    title,
+    client: { name: ctx.clientName, version: ctx.clientVersion },
+    created_at: localIsoString(taskDir.createdAt),
+    target,
+    working_directory: repo ? null : providedDirectory,
+    isolation,
+    agent_profile: { requested: requested.agent_profile, actual: null },
+    effort: { requested: requested.effort ?? null, actual: null },
+    output_schema: input.output_schema ?? null
+  });
   let workingDirectory: string | null = null;
   if (target === 'local') {
-    if (providedDirectory) {
+    if (repo) {
+      const branch = `manus/${taskDir.shortId}`;
+      workingDirectory = await addWorktree(repo, branch, path.join(taskDir.dir, TASK_FILES.worktree), ctx.execFile);
+      record.worktree = { repo, branch };
+    } else if (providedDirectory) {
       workingDirectory = providedDirectory;
     } else {
       const workspace = path.join(taskDir.dir, TASK_FILES.workspace);
@@ -365,19 +394,6 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
       workingDirectory = await realpath(workspace);
     }
   }
-
-  const record = newTaskRecord({
-    short_id: taskDir.shortId,
-    title,
-    client: { name: ctx.clientName, version: ctx.clientVersion },
-    created_at: localIsoString(taskDir.createdAt),
-    target,
-    working_directory: providedDirectory,
-    isolation: 'shared',
-    agent_profile: { requested: requested.agent_profile, actual: null },
-    effort: { requested: requested.effort ?? null, actual: null },
-    output_schema: input.output_schema ?? null
-  });
   await writeTaskRecord(taskDir.dir, record);
 
   const request: CreateTaskRequest = {
@@ -415,6 +431,7 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
   }
   await writeTaskRecord(taskDir.dir, record);
   await appendIndex(ctx.paths, { task_id: record.task_id, dir: path.relative(ctx.paths.root, taskDir.dir), created_at: record.created_at });
+  await audit(ctx, 'task.create', record);
 
   return { loaded: { dir: taskDir.dir, record } };
 }
@@ -431,7 +448,9 @@ export async function getTask(ctx: BridgeContext, taskId: string, detail: 'summa
 export async function downloadTask(ctx: BridgeContext, input: DownloadInput): Promise<BridgeResult> {
   const loaded = await loadTask(ctx, input.task_id);
   const destDir = input.dest_dir === undefined ? undefined : await resolveDirectory(input.dest_dir, 'dest_dir');
-  return syncTask(ctx, loaded, { fetchEvents: true, download: { names: input.names, destDir } });
+  const result = await syncTask(ctx, loaded, { fetchEvents: true, download: { names: input.names, destDir } });
+  await audit(ctx, 'download', loaded.record);
+  return result;
 }
 
 export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[], mode: 'any' | 'all', controls: WaitControls): Promise<BridgeResult[]> {
@@ -490,6 +509,7 @@ export async function startReply(ctx: BridgeContext, input: ReplyInput): Promise
   record.status = 'running';
   record.turn = newTurn(ctx, currentTurn(record).n + 1);
   await writeTaskRecord(loaded.dir, record);
+  await audit(ctx, 'task.sendMessage', record);
 
   return { loaded };
 }
@@ -521,6 +541,7 @@ export async function startConfirm(ctx: BridgeContext, input: ConfirmInput): Pro
   loaded.record.status = 'running';
   loaded.record.turn = newTurn(ctx, currentTurn(loaded.record).n + 1);
   await writeTaskRecord(loaded.dir, loaded.record);
+  await audit(ctx, input.decision === 'approve' ? 'task.confirmAction' : 'task.sendMessage', loaded.record);
 
   return { loaded };
 }
@@ -533,7 +554,34 @@ export async function confirmTask(ctx: BridgeContext, input: ConfirmInput, contr
 export async function stopTask(ctx: BridgeContext, taskId: string): Promise<BridgeResult> {
   const loaded = await loadTask(ctx, taskId);
   await ctx.client.taskStop(taskId);
+  await audit(ctx, 'task.stop', loaded.record);
   return waitAndSync(ctx, loaded, { waitSeconds: STOP_WAIT_SECONDS, requireRunningFirst: false });
+}
+
+export interface DeleteOutcome {
+  task_id: string,
+  deleted: boolean,
+  /** The task was already gone from Manus (HTTP 404); the local record is marked all the same. */
+  already_gone: boolean,
+  task_dir: string
+}
+
+/** Removes the task from Manus; the local record and its files stay, marked with `deleted_at` (design D8). */
+export async function deleteTask(ctx: BridgeContext, taskId: string): Promise<DeleteOutcome> {
+  const loaded = await loadTask(ctx, taskId);
+  let alreadyGone = false;
+  try {
+    await ctx.client.taskDelete(taskId);
+  } catch (error) {
+    if (!(error instanceof ManusApiError) || error.status !== 404) throw error;
+    alreadyGone = true;
+  }
+  await withTaskLock(ctx.paths, loaded.record.short_id, async () => {
+    loaded.record.deleted_at = localIsoString(new Date(clock(ctx)));
+    await writeTaskRecord(loaded.dir, loaded.record);
+  });
+  await audit(ctx, 'task.delete', loaded.record);
+  return { task_id: taskId, deleted: true, already_gone: alreadyGone, task_dir: loaded.dir };
 }
 
 export interface Catalog {

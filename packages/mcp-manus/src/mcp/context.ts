@@ -4,8 +4,11 @@ import type { BridgeConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
 import type { BridgePaths } from '../config/paths';
 import { createCredentialProvider } from '../credentials';
+import { describeError } from '../errors';
 import { normalizeClientName } from '../records/layout';
 import type { ClientName } from '../records/layout';
+import { createLogger, pruneLogs } from '../records/logs';
+import type { Logger } from '../records/logs';
 import { BridgeError } from '../bridge/delegate';
 import type { BridgeContext } from '../bridge/delegate';
 
@@ -19,7 +22,8 @@ export type ContextFactory = (clientInfo: McpClientInfo | undefined) => Promise<
 interface SharedState {
   config: BridgeConfig,
   paths: BridgePaths,
-  client: ManusClient
+  client: ManusClient,
+  log: Logger
 }
 
 const CLIENT_LABELS: Record<ClientName, string | undefined> = { claude: 'Claude', codex: 'Codex', cli: 'CLI', other: undefined };
@@ -46,7 +50,10 @@ export function createContextFactory(env: NodeJS.ProcessEnv): ContextFactory {
       onUnauthorized: () => provider.invalidate(),
       pollQueue: createPollQueue(config.limits.poll_budget_per_min)
     });
-    return { config, paths, client };
+    const log = createLogger(paths);
+    // Old run logs go when a process starts (design D14.9); a failure here must not block the call.
+    pruneLogs(paths).catch((error: unknown) => log.error(`log cleanup failed: ${describeError(error)}`));
+    return { config, paths, client, log };
   };
 
   return async (clientInfo) => {

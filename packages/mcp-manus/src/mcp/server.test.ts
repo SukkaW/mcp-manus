@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'mocha';
@@ -19,6 +19,7 @@ describe('mcp/server', () => {
   let fake: FakeManus;
   let client: Client;
   let seenClientInfo: McpClientInfo | undefined;
+  const logLines: string[] = [];
   let server: ReturnType<typeof createServer>;
 
   before(async () => {
@@ -37,6 +38,7 @@ describe('mcp/server', () => {
         clientName,
         clientVersion: clientInfo?.version ?? null,
         clientLabel: clientLabel(clientName, clientInfo?.name),
+        log: { info: (message) => logLines.push(`INFO ${message}`), error: (message) => logLines.push(`ERROR ${message}`) },
         timers: fakeTimers()
       });
     };
@@ -54,9 +56,9 @@ describe('mcp/server', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  it('lists the eight tools; the async-capable ones carry no output schema', async () => {
+  it('lists the nine tools; the async-capable ones carry no output schema', async () => {
     const { tools } = await client.listTools();
-    expect(tools.map((tool) => tool.name).sort()).toEqual(['manus_confirm', 'manus_delegate', 'manus_download', 'manus_get', 'manus_help', 'manus_reply', 'manus_stop', 'manus_wait']);
+    expect(tools.map((tool) => tool.name).sort()).toEqual(['manus_confirm', 'manus_delegate', 'manus_delete', 'manus_download', 'manus_get', 'manus_help', 'manus_reply', 'manus_stop', 'manus_wait']);
     const delegate = tools.find((tool) => tool.name === 'manus_delegate')!;
     expect(Object.keys((delegate.inputSchema as { properties: Record<string, unknown> }).properties)).toInclude('prompt');
     expect(delegate.outputSchema).toEqual(undefined);
@@ -96,6 +98,18 @@ describe('mcp/server', () => {
 
     const got = await client.callTool({ name: 'manus_get', arguments: { task_id: value.task_id } });
     expect((got.structuredContent as { status: string }).status).toEqual('completed');
+    // The run log names the tool, outcome and task, never the prompt (design D12).
+    expect(logLines.some((line) => line.startsWith(`INFO manus_delegate ok running ${value.task_id} in `))).toEqual(true);
+    expect(logLines.some((line) => line.startsWith(`INFO manus_get ok completed ${value.task_id} in `))).toEqual(true);
+    expect(logLines.join('\n')).not.toInclude('Say OK');
+
+    const deleted = await client.callTool({ name: 'manus_delete', arguments: { task_id: value.task_id } });
+    expect(deleted.structuredContent).toEqual({ task_id: value.task_id, deleted: true, already_gone: false, task_dir: (got.structuredContent as { task_dir: string }).task_dir });
+    const again = await client.callTool({ name: 'manus_delete', arguments: { task_id: value.task_id } });
+    expect((again.structuredContent as { already_gone: boolean }).already_gone).toEqual(true);
+    const record = JSON.parse(await readFile(path.join((got.structuredContent as { task_dir: string }).task_dir, 'task.json'), 'utf8')) as { deleted_at: string | null, status: string };
+    expect(typeof record.deleted_at).toEqual('string');
+    expect(record.status).toEqual('completed');
   });
 
   it('turns bridge and schema errors into isError results', async () => {

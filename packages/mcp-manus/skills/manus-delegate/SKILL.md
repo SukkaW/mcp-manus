@@ -17,6 +17,7 @@ Manus is a separate agent harness, not one of your tools. It has its own large l
 | `manus_reply`    | Answer a question or send a follow-up to the same task.                                                                       |
 | `manus_confirm`  | Approve or reject an action Manus is waiting on.                                                                              |
 | `manus_stop`     | Stop a running task; `manus_reply` can continue it later.                                                                     |
+| `manus_delete`   | Remove a finished task from Manus once its result is recorded; the local record stays.                                        |
 | `manus_download` | Fetch artifacts of a finished task to this Mac.                                                                               |
 | `manus_help`     | `overview`, `delegation`, `questions`: this guide. `catalog`: connector IDs, skill IDs, profiles and the configured defaults. |
 
@@ -129,4 +130,5 @@ Waiting:
 - Each task costs Manus credits; `max` and higher efforts cost more. Do not delegate work you can do yourself in a few minutes.
 - Keep roughly 8 tasks in flight at most; the Manus rate limit counts per user.
 - `manus_stop` stops a task that went wrong; `manus_reply` can resume it.
+- Keep the user's Manus task list clean: once a task's result is read and recorded, remove throwaway and smoke tasks with `manus_delete`. Keep tasks the user may want to open in Manus later. Deletion is irreversible in Manus; the local record under `task_dir` stays.
 - Never put secrets into a brief or an attachment. Manus asks when it needs credentials, and the human enters them.

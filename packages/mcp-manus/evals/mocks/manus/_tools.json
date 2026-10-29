@@ -31,7 +31,7 @@
             "type": "string"
           },
           "isolation": {
-            "description": "shared (default) works directly in working_directory. worktree is not available in this version.",
+            "description": "shared (default) works directly in working_directory. worktree checks out a new branch manus/<id> of that repository into a git worktree under task_dir and works there; working_directory must be inside a git repository.",
             "type": "string",
             "enum": [
               "shared",
@@ -1023,6 +1023,56 @@
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "manus_delete",
+      "title": "Delete a Manus task",
+      "description": "Remove a finished task from Manus so the task list stays clean, once its result has been read and recorded. The local record under task_dir stays. Irreversible in Manus; a task that is already gone counts as deleted.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The task_id returned by manus_delegate."
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "already_gone": {
+            "type": "boolean"
+          },
+          "task_dir": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "deleted",
+          "already_gone",
+          "task_dir"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
         "idempotentHint": true,
         "openWorldHint": true
       }

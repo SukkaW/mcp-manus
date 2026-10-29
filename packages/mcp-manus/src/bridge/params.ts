@@ -16,7 +16,7 @@ export const delegateInputSchema = z.object({
   title: z.string().min(1).max(120).optional().describe('Short task title. Defaults to the first line of prompt. Also names the local task directory.'),
   target: z.enum(['local', 'sandbox']).optional().describe('local: Manus works on this Mac (local files, desktop apps, Computer Use, your logged-in sessions). sandbox: Manus works in its cloud sandbox, keeps going when this Mac sleeps. Default from config.'),
   working_directory: z.string().optional().describe('Absolute path of an existing directory Manus works in. local only. Omit to get an isolated per-task workspace.'),
-  isolation: z.enum(['shared', 'worktree']).optional().describe('shared (default) works directly in working_directory. worktree is not available in this version.'),
+  isolation: z.enum(['shared', 'worktree']).optional().describe('shared (default) works directly in working_directory. worktree checks out a new branch manus/<id> of that repository into a git worktree under task_dir and works there; working_directory must be inside a git repository.'),
   agent_profile: agentProfile,
   effort,
   output_schema: z.record(z.string(), z.unknown()).optional().describe(`JSON Schema for the structured result returned in result. Manus subset: root type object, every property listed in required, additionalProperties false, nullable fields via type arrays such as ["string", "null"], no pattern/min/max keywords, at most ${MAX_RESULT_SCHEMA_DEPTH} nesting levels.`),
@@ -65,6 +65,9 @@ export type ConfirmInput = z.infer<typeof confirmInputSchema>;
 
 export const stopInputSchema = z.object({ task_id: taskId });
 export type StopInput = z.infer<typeof stopInputSchema>;
+
+export const deleteInputSchema = z.object({ task_id: taskId });
+export type DeleteInput = z.infer<typeof deleteInputSchema>;
 
 export const downloadInputSchema = z.object({
   task_id: taskId,

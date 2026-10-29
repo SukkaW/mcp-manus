@@ -184,6 +184,11 @@ export class FakeManus {
         state.finished = true;
         return json(200, { ok: true });
       }
+      case '/v2/task.delete': {
+        const id = String(body?.task_id);
+        if (!this.tasks.delete(id)) return notFound();
+        return json(200, { ok: true, id, deleted: true });
+      }
       case '/v2/task.confirmAction': {
         const state = this.tasks.get(String(body?.task_id));
         if (!state) return notFound();
