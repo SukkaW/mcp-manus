@@ -1,0 +1,5 @@
+{
+  "name": "mcp-manus",
+  "description": "Delegate whole tasks to Manus from Claude Code: the manus-delegate skill and its eval suite",
+  "version": "0.0.0"
+}

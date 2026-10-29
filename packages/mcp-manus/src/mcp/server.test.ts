@@ -72,6 +72,17 @@ describe('mcp/server', () => {
     expect(catalog.local_target_available).toEqual(false);
   });
 
+  it('returns the guide topics as text without touching the API', async () => {
+    const calls = fake.requests.length;
+    const overview = await client.callTool({ name: 'manus_help', arguments: { topic: 'overview' } });
+    expect(overview.isError).not.toEqual(true);
+    expect(overview.structuredContent).toEqual(undefined);
+    expect((overview.content as Array<{ type: string, text: string }>)[0].text.startsWith('# Working with Manus')).toEqual(true);
+    const questions = await client.callTool({ name: 'manus_help', arguments: { topic: 'questions' } });
+    expect((questions.content as Array<{ text: string }>)[0].text.startsWith('## Questions from Manus')).toEqual(true);
+    expect(fake.requests.length).toEqual(calls);
+  });
+
   it('delegates a task and identifies the client in the title', async () => {
     const result = await client.callTool({ name: 'manus_delegate', arguments: { prompt: 'Say OK', target: 'sandbox', wait_seconds: 0 } });
     expect(result.isError).not.toEqual(true);

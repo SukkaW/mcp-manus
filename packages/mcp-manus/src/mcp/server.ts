@@ -2,20 +2,17 @@ import { asyncNoop } from 'foxts/noop';
 import { McpServer } from '@modelcontextprotocol/server';
 import type { CallToolResult, ServerContext } from '@modelcontextprotocol/server';
 import { ManusApiError } from 'manus-api';
-import { z } from 'zod';
 import { BridgeError, catalog, confirmTask, createDelegation, downloadTask, getTask, replyToTask, startConfirm, startDelegation, startReply, stopTask, waitForTasks } from '../bridge/delegate';
 import type { BridgeContext, StartedTurn, WaitControls } from '../bridge/delegate';
 import { confirmInputSchema, delegateInputSchema, downloadInputSchema, getInputSchema, helpInputSchema, replyInputSchema, stopInputSchema, waitInputSchema } from '../bridge/params';
 import { bridgeResultListSchema, bridgeResultSchema } from '../bridge/result';
 import { describeError } from '../errors';
+import { helpText, INSTRUCTIONS } from '../guidance';
 import type { ContextFactory, McpClientInfo } from './context';
 import { clientWantsTask, registerTaskHandlers, taskHandle, toolResultOf } from './tasks';
 
 export const SERVER_NAME = 'mcp-manus';
 export const SERVER_VERSION = '0.0.0';
-
-/** Loaded by Claude Code at session start (design D13 L1, at most 4,096 characters). Final wording comes with the skill in P5. */
-const INSTRUCTIONS = 'mcp-manus hands whole tasks to Manus, which runs them on this Mac or in its cloud sandbox and reports back like a subagent. Call manus_help with topic=catalog to see the available connectors, skills, profiles and defaults before the first manus_delegate.';
 
 export interface ServerDeps {
   getContext: ContextFactory
@@ -85,7 +82,7 @@ export function createServer(deps: ServerDeps): McpServer {
 
   server.registerTool('manus_delegate', {
     title: 'Delegate a task to Manus',
-    description: 'Start a Manus task and wait for the result, like handing work to a subagent. Use it for work that needs this Mac\'s desktop apps or logins (target=local), long research, document or site generation, or Manus connectors; not for small edits or quick lookups. Write a self-contained prompt. Returns status, summary, result (when output_schema was given), changed_files, artifacts, pending question and the next step. If the wait runs out, the task keeps running: continue with manus_wait or manus_get. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles.',
+    description: 'Run a task on Manus, a separate agent harness with its own model, MCP connectors, Computer Use and cloud sandbox, and wait for the result. Use it for work that needs this Mac\'s desktop apps or logins (target=local), long research, document or site generation, or Manus connectors; not for small edits or quick lookups. Write a self-contained prompt: Manus does not see this conversation. Returns status, summary, result (when output_schema was given), changed_files, artifacts, pending question and the next step. If the wait runs out, the task keeps running: continue with manus_wait or manus_get. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles. manus_help topic=overview is the full guide.',
     inputSchema: delegateInputSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
   }, (input, ctx) => (clientWantsTask(ctx)
@@ -112,7 +109,7 @@ export function createServer(deps: ServerDeps): McpServer {
 
   server.registerTool('manus_reply', {
     title: 'Reply to Manus',
-    description: 'Answer a pending question (status needs_input) or send a follow-up instruction to the same Manus task, then wait like manus_delegate. Relay questions with requires_human=true to the human before answering. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles.',
+    description: 'Answer a pending question (status needs_input) or send a follow-up instruction to the same Manus task, then wait like manus_delegate. Most questions go to the human first, with the options and your recommendation; answer yourself only when the brief, the conversation or the repository already settles it, and tell the human what you answered. pending.requires_human=true always goes to the human. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles.',
     inputSchema: replyInputSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
   }, (input, ctx) => (clientWantsTask(ctx)
@@ -145,22 +142,23 @@ export function createServer(deps: ServerDeps): McpServer {
   }, (input, ctx) => run(ctx, (bridge) => downloadTask(bridge, input)));
 
   server.registerTool('manus_help', {
-    title: 'Manus catalog',
-    description: 'What manus_delegate can use: connector IDs, skill IDs, agent profiles and efforts, the configured defaults, and whether target=local is available.',
+    title: 'Manus guide and catalog',
+    description: 'overview, delegation and questions return the usage guide, the same text as the manus-delegate skill: when to delegate, targets, profiles, how to write a brief, who answers a question from Manus, how to read results. catalog returns what manus_delegate can use right now: connector IDs, skill IDs, agent profiles and efforts, the configured defaults, and whether target=local is available.',
     inputSchema: helpInputSchema,
-    outputSchema: z.object({
-      connectors: z.array(z.object({ id: z.string(), name: z.string().nullable(), type: z.string().nullable(), category: z.string().nullable(), description: z.string().nullable() })),
-      skills: z.array(z.object({ id: z.string(), name: z.string().nullable(), owner_type: z.string().nullable(), description: z.string().nullable() })),
-      agent_profiles: z.array(z.string()),
-      efforts: z.array(z.string()),
-      defaults: z.record(z.string(), z.unknown()),
-      local_target_available: z.boolean()
-    }),
     annotations: { readOnlyHint: true, openWorldHint: true }
-  }, (_input, ctx) => run(ctx, async (bridge) => {
-    const result = await catalog(bridge);
-    return { ...result, agent_profiles: [...result.agent_profiles], efforts: [...result.efforts] };
-  }));
+  }, (input, ctx) => {
+    if (input.topic !== 'catalog') {
+      try {
+        return { content: [{ type: 'text', text: helpText(input.topic) }] };
+      } catch (error) {
+        return { content: [{ type: 'text', text: describeError(error) }], isError: true };
+      }
+    }
+    return run(ctx, async (bridge) => {
+      const result = await catalog(bridge);
+      return { ...result, agent_profiles: [...result.agent_profiles], efforts: [...result.efforts] };
+    });
+  });
 
   registerTaskHandlers(server, bridgeContext);
   return server;

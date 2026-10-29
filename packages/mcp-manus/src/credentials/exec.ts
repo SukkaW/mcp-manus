@@ -9,6 +9,7 @@ export const defaultExecFile: ExecFile = promisify(execFile);
 /** Error thrown by the promisified `execFile`: `code` is the exit code (or a system error code). */
 export interface ExecFileError extends Error {
   code?: number | string,
+  stdout?: string,
   stderr?: string,
   killed?: boolean,
   signal?: string

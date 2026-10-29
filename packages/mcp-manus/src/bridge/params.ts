@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { AGENT_EFFORTS, AGENT_PROFILES } from 'manus-api';
+import { HELP_TOPICS } from '../guidance';
 import { MAX_RESULT_SCHEMA_DEPTH } from './envelope';
 
 /** Tool inputs (design 6.4). Descriptions are the only documentation the model sees for each argument. */
@@ -73,6 +74,6 @@ export const downloadInputSchema = z.object({
 export type DownloadInput = z.infer<typeof downloadInputSchema>;
 
 export const helpInputSchema = z.object({
-  topic: z.enum(['catalog']).describe('catalog: the connectors, skills, agent profiles and defaults available to manus_delegate.')
+  topic: z.enum(HELP_TOPICS).describe('overview: the whole guide (when to delegate, targets, profiles, briefs, questions, results). delegation: the target, working directory, profile, brief and result sections. questions: who answers a question from Manus. catalog: connector IDs, skill IDs, agent profiles, efforts, the configured defaults and whether target=local is available.')
 });
 export type HelpInput = z.infer<typeof helpInputSchema>;

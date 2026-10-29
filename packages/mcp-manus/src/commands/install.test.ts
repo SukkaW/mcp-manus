@@ -1,0 +1,109 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'mocha';
+import { expect } from 'earl';
+import type { ExecFile, ExecFileError } from '../credentials/exec';
+import { packageRoot, skillDir } from '../guidance';
+import { CODEX_TOOL_TIMEOUT_SEC, ensureCodexTimeout, install } from './install';
+import type { InstallDeps } from './install';
+
+const CODEX_TABLE = '[mcp_servers.manus]\ncommand = "node"\nargs = ["/abs/dist/bin.js", "mcp"]\n';
+
+function failure(message: string, extra: Partial<ExecFileError> = {}): ExecFileError {
+  return Object.assign(new Error(message), { code: 1, ...extra });
+}
+
+function deps(homedir: string, execFile: ExecFile, env: NodeJS.ProcessEnv = {}): InstallDeps {
+  return {
+    env,
+    execFile,
+    homedir,
+    binPath: '/abs/dist/bin.js',
+    skillSource: skillDir(packageRoot())
+  };
+}
+
+const missingClaudeFailingCodex: ExecFile = (file) => {
+  if (file === 'claude') return Promise.reject(failure('spawn claude ENOENT', { code: 'ENOENT' }));
+  return Promise.reject(failure('exit 2', { stderr: 'invalid config\n' }));
+};
+
+describe('commands/install', () => {
+  let root: string;
+  let runs = 0;
+  const home = async () => {
+    const dir = path.join(root, `home-${++runs}`);
+    await mkdir(path.join(dir, '.codex'), { recursive: true });
+    return dir;
+  };
+
+  before(async () => {
+    root = await mkdtemp(path.join(tmpdir(), 'mcp-manus-install-'));
+  });
+  after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('registers both hosts, adds the Codex timeout once and copies the skill', async () => {
+    const homedir = await home();
+    const configFile = path.join(homedir, '.codex', 'config.toml');
+    const calls: string[][] = [];
+    const execFile: ExecFile = async (file, args) => {
+      calls.push([file, ...args]);
+      if (file === 'codex' && args[1] === 'add') await writeFile(configFile, `# mine\n[mcp_servers.other]\ncommand = "x"\n\n${CODEX_TABLE}\n[mcp_servers.manus.env]\nMANUS_MCP_ROOT = "/custom root"\n`);
+      return { stdout: 'ok\n', stderr: '' };
+    };
+
+    const steps = await install(deps(homedir, execFile, { MANUS_MCP_ROOT: '/custom root' }));
+    expect(steps.map((step) => step.level)).toEqual(['ok', 'ok', 'ok']);
+    expect(calls).toEqual([
+      ['claude', 'mcp', 'add', '--scope', 'user', 'manus', '-e', 'MANUS_MCP_ROOT=/custom root', '--', 'node', '/abs/dist/bin.js', 'mcp'],
+      ['codex', 'mcp', 'add', 'manus', '--env', 'MANUS_MCP_ROOT=/custom root', '--', 'node', '/abs/dist/bin.js', 'mcp']
+    ]);
+    expect(await readFile(configFile, 'utf8')).toEqual(`# mine\n[mcp_servers.other]\ncommand = "x"\n\n[mcp_servers.manus]\ntool_timeout_sec = ${CODEX_TOOL_TIMEOUT_SEC}\ncommand = "node"\nargs = ["/abs/dist/bin.js", "mcp"]\n\n[mcp_servers.manus.env]\nMANUS_MCP_ROOT = "/custom root"\n`);
+    expect(await ensureCodexTimeout(configFile)).toEqual('present');
+
+    const claudeSkill = await readFile(path.join(homedir, '.claude', 'skills', 'manus-delegate', 'SKILL.md'), 'utf8');
+    const codexSkill = await readFile(path.join(homedir, '.agents', 'skills', 'manus-delegate', 'SKILL.md'), 'utf8');
+    expect(claudeSkill).toEqual(await readFile(path.join(skillDir(packageRoot()), 'SKILL.md'), 'utf8'));
+    expect(codexSkill).toEqual(claudeSkill);
+  });
+
+  it('re-adds an existing Claude Code entry, keeps a Codex timeout the user set, and passes no env for the default root', async () => {
+    const homedir = await home();
+    const configFile = path.join(homedir, '.codex', 'config.toml');
+    const calls: string[][] = [];
+    let claudeAdds = 0;
+    const execFile: ExecFile = async (file, args) => {
+      calls.push([file, ...args]);
+      if (file === 'claude' && args[1] === 'add' && claudeAdds++ === 0) throw failure('exit 1', { stderr: 'MCP server manus already exists in user config\n' });
+      if (file === 'codex' && args[1] === 'add') await writeFile(configFile, `${CODEX_TABLE}tool_timeout_sec = 120\n`);
+      return { stdout: '', stderr: '' };
+    };
+
+    const steps = await install(deps(homedir, execFile));
+    expect(steps.map((step) => step.level)).toEqual(['ok', 'ok', 'ok']);
+    expect(calls.slice(0, 3)).toEqual([
+      ['claude', 'mcp', 'add', '--scope', 'user', 'manus', '--', 'node', '/abs/dist/bin.js', 'mcp'],
+      ['claude', 'mcp', 'remove', '-s', 'user', 'manus'],
+      ['claude', 'mcp', 'add', '--scope', 'user', 'manus', '--', 'node', '/abs/dist/bin.js', 'mcp']
+    ]);
+    expect(await readFile(configFile, 'utf8')).toEqual(`${CODEX_TABLE}tool_timeout_sec = 120\n`);
+    expect(steps[1].detail).toInclude('already set');
+  });
+
+  it('skips a host whose CLI is missing and fails on other errors', async () => {
+    const homedir = await home();
+    const steps = await install(deps(homedir, missingClaudeFailingCodex));
+    expect(steps.map((step) => step.level)).toEqual(['skip', 'fail', 'ok']);
+    expect(steps[0].detail).toInclude('claude mcp add --scope user manus -- node /abs/dist/bin.js mcp');
+    expect(steps[1].detail).toEqual('invalid config');
+  });
+
+  it('reports a Codex config without the server table', async () => {
+    const configFile = path.join(await home(), '.codex', 'config.toml');
+    await writeFile(configFile, '[mcp_servers.other]\ncommand = "x"\n');
+    expect(await ensureCodexTimeout(configFile)).toEqual('table-missing');
+  });
+});

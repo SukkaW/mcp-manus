@@ -8,6 +8,13 @@ import { resolvePaths } from '../config/paths';
 import { createCredentialProvider } from '../credentials';
 import { findOp, listOpAccounts } from '../credentials/onepassword';
 import { describeError } from '../errors';
+import { PROJECT_INSTRUCTION, PROJECT_NAME } from '../guidance';
+
+async function createProject(client: ManusClient): Promise<string> {
+  const { project } = await client.projectCreate({ name: PROJECT_NAME, instruction: PROJECT_INSTRUCTION });
+  console.log(`Created Manus Project "${PROJECT_NAME}" (${project.id})`);
+  return project.id;
+}
 
 /** Interactive first-time configuration (design D15.3 and 6.3). Reads the key once to validate it; never prints or stores it. */
 export async function runSetup(env: NodeJS.ProcessEnv = process.env): Promise<number> {
@@ -98,6 +105,21 @@ export async function runSetup(env: NodeJS.ProcessEnv = process.env): Promise<nu
       config.defaults.effort = effort === 'none' ? null : effort;
     } else {
       config.defaults.effort = null;
+    }
+
+    // Every delegated task runs in one Manus Project whose instruction tells Manus it works for an
+    // agent (design D9). The API cannot change an instruction, so refreshing it means a new Project.
+    if (config.project_id) {
+      const action = await choose(`Manus Project ${config.project_id}: keep it, or create a new "${PROJECT_NAME}" with the current instruction`, ['keep', 'create'], 'keep');
+      if (action === 'create') config.project_id = await createProject(client);
+    } else {
+      const existing = (await client.projectList()).data.find((project) => project.name === PROJECT_NAME);
+      if (existing) {
+        const action = await choose(`Found Manus Project "${PROJECT_NAME}" (${existing.id}): reuse it, or create a new one`, ['reuse', 'create'], 'reuse');
+        config.project_id = action === 'reuse' ? existing.id : await createProject(client);
+      } else {
+        config.project_id = await createProject(client);
+      }
     }
 
     await saveConfig(paths, config);

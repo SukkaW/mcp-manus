@@ -10,7 +10,8 @@
   },
   "bin": "./dist/bin.js",
   "files": [
-    "dist"
+    "dist",
+    "skills"
   ],
   "scripts": {
     "build": "bunchee --no-sourcemap",
