@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'mocha';
@@ -62,7 +62,6 @@ describe('config', () => {
     expect(await loadConfig(paths)).toEqual(config);
     expect((await stat(paths.root)).mode & 0o777).toEqual(0o700);
     expect(JSON.parse(await readFile(paths.layoutFile, 'utf8'))).toEqual({ layout_version: 1 });
-    expect(await readdir(paths.tmpDir)).toEqual([]);
   });
 
   it('fills in missing fields of a partial file', async () => {

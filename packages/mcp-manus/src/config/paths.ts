@@ -10,7 +10,6 @@ export interface BridgePaths {
   bridgeDir: string,
   configFile: string,
   layoutFile: string,
-  tmpDir: string,
   tasksDir: string
 }
 
@@ -22,7 +21,6 @@ export function resolvePaths(env: NodeJS.ProcessEnv = process.env): BridgePaths 
     bridgeDir,
     configFile: path.join(bridgeDir, 'config.json'),
     layoutFile: path.join(bridgeDir, 'layout.json'),
-    tmpDir: path.join(bridgeDir, 'tmp'),
     tasksDir: path.join(root, 'Tasks')
   };
 }

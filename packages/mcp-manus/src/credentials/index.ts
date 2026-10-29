@@ -88,7 +88,7 @@ export function createCredentialProvider(credentials: BridgeConfig['credentials'
           return key;
         })
         .catch((error: unknown) => {
-          throw error instanceof CredentialError ? error : new CredentialError(extractErrorMessage(error) ?? 'Could not read the API key.', { cause: error });
+          throw error instanceof CredentialError ? error : new CredentialError(extractErrorMessage(error, false) ?? 'Could not read the API key.', { cause: error });
         })
         .finally(() => {
           inflight = undefined;

@@ -1,0 +1,105 @@
+import { mkdir, mkdtemp, readFile, rm, utimes } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'mocha';
+import { expect } from 'earl';
+import { wait } from 'foxts/wait';
+import type { TaskEvent } from 'manus-api';
+import { resolvePaths } from '../config/paths';
+import type { BridgePaths } from '../config/paths';
+import { locksDir, TASK_FILES } from './layout';
+import {
+  appendIndex, createTaskDirectory, findTaskDir, mergeNewEvents, newTaskRecord, readRawEvents, readTaskRecord, withTaskLock, writeTaskRecord
+} from './task-record';
+import type { TaskRecord } from './task-record';
+
+function record(shortId: string, taskId: string | null): TaskRecord {
+  const base = newTaskRecord({
+    short_id: shortId,
+    title: 'Test',
+    client: { name: 'claude', version: '2.1.311' },
+    created_at: '2026-10-29T16:00:00+08:00',
+    target: 'sandbox',
+    working_directory: null,
+    isolation: 'shared',
+    agent_profile: { requested: 'standard', actual: null },
+    effort: { requested: null, actual: null },
+    output_schema: null
+  });
+  base.task_id = taskId;
+  return base;
+}
+
+const event = (id: string): TaskEvent => ({ id, timestamp: '1793260000000', type: 'user_stop' });
+
+describe('records/task-record', () => {
+  let root: string;
+  let paths: BridgePaths;
+  before(async () => {
+    root = await mkdtemp(path.join(tmpdir(), 'mcp-manus-records-'));
+    paths = resolvePaths({ MANUS_MCP_ROOT: root });
+  });
+  after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('creates distinct task directories with a raw events folder', async () => {
+    const a = await createTaskDirectory(paths, 'claude', 'Same title');
+    const b = await createTaskDirectory(paths, 'claude', 'Same title');
+    expect(a.dir).not.toEqual(b.dir);
+    expect(path.dirname(a.dir)).toEqual(path.dirname(b.dir));
+    expect(await readFile(path.join(a.dir, TASK_FILES.rawDir, '..', TASK_FILES.record)).catch(() => 'missing')).toEqual('missing');
+  });
+
+  it('round-trips task.json', async () => {
+    const { dir, shortId } = await createTaskDirectory(paths, 'codex', 'Round trip');
+    const value = record(shortId, 'TASK000000000000000001');
+    await writeTaskRecord(dir, value);
+    expect(await readTaskRecord(dir)).toEqual(value);
+  });
+
+  it('appends only unseen events and reads them back in order', async () => {
+    const { dir } = await createTaskDirectory(paths, 'claude', 'Events');
+    expect(await readRawEvents(dir)).toEqual([]);
+    const first = await mergeNewEvents(dir, [event('e1'), event('e2')]);
+    expect(first.map((e) => e.id)).toEqual(['e1', 'e2']);
+    const second = await mergeNewEvents(dir, [event('e1'), event('e2'), event('e3')]);
+    expect(second.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
+    expect((await readRawEvents(dir)).map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
+  });
+
+  it('finds a task directory through the index, and by scanning when the index is missing', async () => {
+    const { dir, shortId } = await createTaskDirectory(paths, 'claude', 'Indexed');
+    await writeTaskRecord(dir, record(shortId, 'TASK000000000000000002'));
+    expect(await findTaskDir(paths, 'TASK000000000000000002')).toEqual(dir);
+
+    await appendIndex(paths, { task_id: 'TASK000000000000000002', dir: path.relative(root, dir), created_at: 'x' });
+    expect(await findTaskDir(paths, 'TASK000000000000000002')).toEqual(dir);
+    expect(await findTaskDir(paths, 'TASK000000000000000999')).toEqual(undefined);
+  });
+
+  it('serializes writers per task and clears stale locks', async () => {
+    const order: string[] = [];
+    await Promise.all([
+      withTaskLock(paths, 'lock01', async () => {
+        order.push('a-start');
+        await wait(300);
+        order.push('a-end');
+      }),
+      (async () => {
+        await wait(50);
+        await withTaskLock(paths, 'lock01', () => {
+          order.push('b');
+          return Promise.resolve();
+        });
+      })()
+    ]);
+    expect(order).toEqual(['a-start', 'a-end', 'b']);
+
+    const stale = path.join(locksDir(paths), 'lock02.lock');
+    await mkdir(stale, { recursive: true });
+    const old = new Date(Date.now() - 120000);
+    await utimes(stale, old, old);
+    expect(await withTaskLock(paths, 'lock02', () => Promise.resolve('ran'))).toEqual('ran');
+  });
+});

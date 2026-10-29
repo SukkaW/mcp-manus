@@ -1,0 +1,260 @@
+import { appendFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { writeFile } from 'atomically';
+import { wait } from 'foxts/wait';
+import type { AgentEffort, AgentProfile, TaskEvent } from 'manus-api';
+import type { BridgeStatus } from '../bridge/result';
+import { LAYOUT_VERSION } from '../config/config';
+import type { BridgePaths } from '../config/paths';
+import { indexFile, locksDir, monthDirName, newShortId, TASK_FILES, taskDirName } from './layout';
+import type { ClientName } from './layout';
+
+export type TaskRecordStatus = 'creating' | 'create_failed' | BridgeStatus;
+
+/** `task.json` (design D14.4). Paths inside the task directory are relative, external ones absolute. */
+export interface TaskRecord {
+  layout_version: number,
+  short_id: string,
+  task_id: string | null,
+  task_url: string | null,
+  title: string,
+  client: { name: ClientName, version: string | null },
+  created_at: string,
+  target: 'local' | 'sandbox',
+  /** null means the task's own `workspace/`. */
+  working_directory: string | null,
+  isolation: 'shared',
+  agent_profile: { requested: AgentProfile, actual: AgentProfile | null },
+  effort: { requested: AgentEffort | null, actual: AgentEffort | null },
+  /** The caller's `output_schema`, re-sent with every follow-up turn (design D9). */
+  output_schema: Record<string, unknown> | null,
+  status: TaskRecordStatus,
+  last_synced_at: string | null,
+  /** ID of the newest event in `.raw/messages.jsonl`. */
+  event_cursor: string | null,
+  error: string | null
+}
+
+export interface TaskDirectory {
+  dir: string,
+  shortId: string,
+  createdAt: Date
+}
+
+const MAX_DIR_ATTEMPTS = 5;
+
+/** Creates the task directory exclusively; a name collision gets a new short ID (design D14.3). */
+export async function createTaskDirectory(paths: BridgePaths, client: ClientName, title: string, createdAt = new Date()): Promise<TaskDirectory> {
+  const monthDir = path.join(paths.tasksDir, monthDirName(createdAt));
+  await mkdir(monthDir, { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < MAX_DIR_ATTEMPTS; attempt++) {
+    const shortId = newShortId();
+    const dir = path.join(monthDir, taskDirName(createdAt, client, title, shortId));
+    try {
+      // eslint-disable-next-line no-await-in-loop -- retry on name collision
+      await mkdir(dir, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw error;
+    }
+    // eslint-disable-next-line no-await-in-loop -- runs once, after the exclusive mkdir succeeded
+    await mkdir(path.join(dir, TASK_FILES.rawDir), { mode: 0o700 });
+    return { dir, shortId, createdAt };
+  }
+  throw new Error(`Could not allocate a task directory under ${monthDir}`);
+}
+
+export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'status' | 'last_synced_at' | 'event_cursor' | 'error'>): TaskRecord {
+  return {
+    layout_version: LAYOUT_VERSION,
+    ...init,
+    task_id: null,
+    task_url: null,
+    status: 'creating',
+    last_synced_at: null,
+    event_cursor: null,
+    error: null
+  };
+}
+
+export function writeTaskRecord(dir: string, record: TaskRecord): Promise<void> {
+  return writeFile(path.join(dir, TASK_FILES.record), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+}
+
+export async function readTaskRecord(dir: string): Promise<TaskRecord> {
+  return JSON.parse(await readFile(path.join(dir, TASK_FILES.record), 'utf8')) as TaskRecord;
+}
+
+export async function readRawEvents(dir: string): Promise<TaskEvent[]> {
+  let text: string;
+  try {
+    text = await readFile(path.join(dir, TASK_FILES.rawEvents), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const lines = text.split('\n');
+  const events: TaskEvent[] = [];
+  for (let i = 0, len = lines.length; i < len; i++) {
+    if (!lines[i]) continue;
+    try {
+      events.push(JSON.parse(lines[i]) as TaskEvent);
+    } catch {
+      // a torn line from an interrupted write; the next sync appends the event again
+    }
+  }
+  return events;
+}
+
+/** Appends the events not yet on disk and returns the full ascending list (design D14.4, append-only). */
+export async function mergeNewEvents(dir: string, fetched: readonly TaskEvent[]): Promise<TaskEvent[]> {
+  const stored = await readRawEvents(dir);
+  const known = new Set<string>();
+  for (let i = 0, len = stored.length; i < len; i++) known.add(stored[i].id);
+  let lines = '';
+  for (let i = 0, len = fetched.length; i < len; i++) {
+    const event = fetched[i];
+    if (known.has(event.id)) continue;
+    known.add(event.id);
+    stored.push(event);
+    lines += `${JSON.stringify(event)}\n`;
+  }
+  if (lines) await appendFile(path.join(dir, TASK_FILES.rawEvents), lines, { mode: 0o600 });
+  return stored;
+}
+
+export interface TaskOutputs {
+  report: string,
+  result: string,
+  transcript: string
+}
+
+export async function writeTaskOutputs(dir: string, outputs: TaskOutputs): Promise<void> {
+  await writeFile(path.join(dir, TASK_FILES.report), outputs.report, { mode: 0o600 });
+  await writeFile(path.join(dir, TASK_FILES.result), outputs.result, { mode: 0o600 });
+  await writeFile(path.join(dir, TASK_FILES.transcript), outputs.transcript, { mode: 0o600 });
+}
+
+interface IndexEntry {
+  task_id: string,
+  /** Relative to the root directory, so the root can move (design D14.4). */
+  dir: string,
+  created_at: string
+}
+
+export async function appendIndex(paths: BridgePaths, entry: IndexEntry): Promise<void> {
+  await mkdir(paths.bridgeDir, { recursive: true, mode: 0o700 });
+  await appendFile(indexFile(paths), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+}
+
+async function readIndex(paths: BridgePaths): Promise<IndexEntry[]> {
+  let text: string;
+  try {
+    text = await readFile(indexFile(paths), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const lines = text.split('\n');
+  const entries: IndexEntry[] = [];
+  for (let i = 0, len = lines.length; i < len; i++) {
+    if (!lines[i]) continue;
+    try {
+      entries.push(JSON.parse(lines[i]) as IndexEntry);
+    } catch {
+      // torn line
+    }
+  }
+  return entries;
+}
+
+async function isDirectory(dir: string): Promise<boolean> {
+  try {
+    return (await stat(dir)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Index first; falls back to scanning every `task.json` when the index is missing or stale (design D2). */
+export async function findTaskDir(paths: BridgePaths, taskId: string): Promise<string | undefined> {
+  const entries = await readIndex(paths);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].task_id !== taskId) continue;
+    const dir = path.join(paths.root, entries[i].dir);
+    // eslint-disable-next-line no-await-in-loop -- newest matching entry first
+    if (await isDirectory(dir)) return dir;
+  }
+
+  let months: string[];
+  try {
+    months = await readdir(paths.tasksDir);
+  } catch {
+    return undefined;
+  }
+  for (let m = 0, mlen = months.length; m < mlen; m++) {
+    const monthDir = path.join(paths.tasksDir, months[m]);
+    let names: string[];
+    try {
+      // eslint-disable-next-line no-await-in-loop -- sequential scan
+      names = await readdir(monthDir);
+    } catch {
+      continue;
+    }
+    for (let n = 0, nlen = names.length; n < nlen; n++) {
+      const dir = path.join(monthDir, names[n]);
+      try {
+        // eslint-disable-next-line no-await-in-loop -- sequential scan
+        const record = await readTaskRecord(dir);
+        if (record.task_id === taskId) return dir;
+      } catch {
+        // not a task directory
+      }
+    }
+  }
+  return undefined;
+}
+
+/** A lock held longer than this is treated as left behind by a dead process (design D14.7). */
+const LOCK_STALE_MS = 60000;
+const LOCK_WAIT_MS = 15000;
+const LOCK_POLL_MS = 250;
+
+/** One writer per task directory, across mcp-manus processes (design D14.7). */
+export async function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: () => Promise<T>): Promise<T> {
+  const dir = locksDir(paths);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const lock = path.join(dir, `${shortId}.lock`);
+  const started = Date.now();
+  for (;;) {
+    try {
+      // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
+      await mkdir(lock);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    let age: number;
+    try {
+      // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
+      age = Date.now() - (await stat(lock)).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (age > LOCK_STALE_MS) {
+      // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
+      await rm(lock, { recursive: true, force: true });
+      continue;
+    }
+    if (Date.now() - started > LOCK_WAIT_MS) {
+      throw new Error(`Task ${shortId} is being updated by another mcp-manus process; try again in a moment.`);
+    }
+    // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
+    await wait(LOCK_POLL_MS);
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm(lock, { recursive: true, force: true });
+  }
+}

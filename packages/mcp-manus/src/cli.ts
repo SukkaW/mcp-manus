@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util';
 import { extractErrorMessage } from 'foxts/extract-error-message';
 import { runDoctor } from './commands/doctor';
+import { runMcp } from './commands/mcp';
 import { runSetup } from './commands/setup';
 
 const USAGE = `Usage: mcp-manus <command>
@@ -8,6 +9,7 @@ const USAGE = `Usage: mcp-manus <command>
 Commands:
   setup    Configure the API key source, device ID and defaults
   doctor   Check the configuration, credentials and API access
+  mcp      Run as a stdio MCP server (for Claude Code and Codex)
 
 Environment:
   MANUS_MCP_ROOT    Root directory (default: ~/Manus MCP)
@@ -44,6 +46,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       return runSetup();
     case 'doctor':
       return runDoctor();
+    case 'mcp':
+      return runMcp();
     case undefined:
       console.error(USAGE);
       return 1;

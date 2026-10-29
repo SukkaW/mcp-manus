@@ -1,6 +1,6 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import path from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
 import process from 'node:process';
+import { writeFile } from 'atomically';
 import { AGENT_EFFORTS, AGENT_PROFILES } from 'manus-api';
 import { z } from 'zod';
 import type { BridgePaths } from './paths';
@@ -78,14 +78,11 @@ export async function loadConfig(paths: BridgePaths): Promise<BridgeConfig | und
   return parsed.data;
 }
 
-/** Writes through `.bridge/tmp/` and renames, so concurrent readers never see a partial file (D14.7). */
+/** Atomic write (temp file plus rename), so concurrent readers never see a partial file (D14.7). */
 export async function saveConfig(paths: BridgePaths, config: BridgeConfig): Promise<void> {
   await mkdir(paths.root, { recursive: true, mode: 0o700 });
-  await mkdir(paths.tmpDir, { recursive: true, mode: 0o700 });
-
-  const tmpFile = path.join(paths.tmpDir, `config.${process.pid}.${Date.now()}.json`);
-  await writeFile(tmpFile, `${JSON.stringify(configSchema.parse(config), null, 2)}\n`, { mode: 0o600 });
-  await rename(tmpFile, paths.configFile);
+  await mkdir(paths.bridgeDir, { recursive: true, mode: 0o700 });
+  await writeFile(paths.configFile, `${JSON.stringify(configSchema.parse(config), null, 2)}\n`, { mode: 0o600 });
 
   try {
     await readFile(paths.layoutFile);
