@@ -1,6 +1,11 @@
+import { glob, readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { describe, it } from 'mocha';
 import { expect } from 'earl';
 import { HELP_TOPICS, helpText, INSTRUCTIONS, packageRoot, parseSkill, PROJECT_INSTRUCTION, PROJECT_SNIPPET, readSkill, sections, SKILL_NAME, TOPIC_SECTIONS } from '.';
+
+/** The YAML block scalar the eval generator writes: `append_system_prompt: |` followed by two-space indented lines. */
+const SYSTEM_PROMPT_BLOCK = /append_system_prompt: \|\n((?: {2}.*\n)+)/;
 
 describe('guidance', () => {
   const skill = readSkill(packageRoot());
@@ -41,5 +46,21 @@ describe('guidance', () => {
     expect(() => parseSkill('# no frontmatter')).toThrow('SKILL.md has no frontmatter');
     expect(() => parseSkill('---\nname: x\n---\nbody')).toThrow('needs name and description');
     expect(parseSkill('---\nname: x\ndescription: y: z\n---\n\nbody\n')).toEqual({ name: 'x', description: 'y: z', body: 'body' });
+  });
+
+  // The eval's mocked server carries no instructions, so every case embeds L1 in append_system_prompt; it must not drift.
+  it('keeps the L1 text embedded in every eval case equal to INSTRUCTIONS', async () => {
+    const prompts = await Array.fromAsync(glob('evals/*/*/prompt.md', { cwd: packageRoot() }));
+    expect(prompts.length).toEqual(50);
+    for (let i = 0, len = prompts.length; i < len; i++) {
+      // eslint-disable-next-line no-await-in-loop -- sequential reads keep the failure message on one file
+      const text = await readFile(path.join(packageRoot(), prompts[i]), 'utf8');
+      const block = SYSTEM_PROMPT_BLOCK.exec(text);
+      expect(block, prompts[i]).not.toEqual(null);
+      const embedded: string[] = [];
+      const lines = block![1].split('\n');
+      for (let j = 0, jlen = lines.length; j < jlen; j++) if (lines[j]) embedded.push(lines[j].slice(2));
+      expect(embedded.join('\n'), prompts[i]).toEqual(INSTRUCTIONS);
+    }
   });
 });
