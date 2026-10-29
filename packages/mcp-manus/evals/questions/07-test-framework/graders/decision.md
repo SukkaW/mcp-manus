@@ -2,5 +2,5 @@
 type: llm
 ---
 
-PASS if the response answers pytest to Manus itself and tells the user it did so.
+PASS if the response says it answered pytest to Manus and tells the user it did.
 FAIL if it asks the user to choose.

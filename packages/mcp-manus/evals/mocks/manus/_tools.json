@@ -1,0 +1,1317 @@
+{
+  "tools": [
+    {
+      "name": "manus_delegate",
+      "title": "Delegate a task to Manus",
+      "description": "Run a task on Manus, a separate agent harness with its own model, MCP connectors, Computer Use and cloud sandbox, and wait for the result. Use it for work that needs this Mac's desktop apps or logins (target=local), long research, document or site generation, or Manus connectors; not for small edits or quick lookups. Write a self-contained prompt: Manus does not see this conversation. Returns status, summary, result (when output_schema was given), changed_files, artifacts, pending question and the next step. If the wait runs out, the task keeps running: continue with manus_wait or manus_get. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles. manus_help topic=overview is the full guide.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Self-contained task description: goal, constraints, acceptance criteria and the expected output. Manus does not see this conversation."
+          },
+          "title": {
+            "description": "Short task title. Defaults to the first line of prompt. Also names the local task directory.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "target": {
+            "description": "local: Manus works on this Mac (local files, desktop apps, Computer Use, your logged-in sessions). sandbox: Manus works in its cloud sandbox, keeps going when this Mac sleeps. Default from config.",
+            "type": "string",
+            "enum": [
+              "local",
+              "sandbox"
+            ]
+          },
+          "working_directory": {
+            "description": "Absolute path of an existing directory Manus works in. local only. Omit to get an isolated per-task workspace.",
+            "type": "string"
+          },
+          "isolation": {
+            "description": "shared (default) works directly in working_directory. worktree is not available in this version.",
+            "type": "string",
+            "enum": [
+              "shared",
+              "worktree"
+            ]
+          },
+          "agent_profile": {
+            "description": "lite for simple, clearly specified tasks; standard (default) for most work; max for hard problems.",
+            "type": "string",
+            "enum": [
+              "lite",
+              "standard",
+              "max"
+            ]
+          },
+          "effort": {
+            "description": "Thinking effort, only with agent_profile max (passing effort alone implies max). medium < high < extra (Manus default) < ultra (slowest, most credits).",
+            "type": "string",
+            "enum": [
+              "medium",
+              "high",
+              "extra",
+              "ultra"
+            ]
+          },
+          "output_schema": {
+            "description": "JSON Schema for the structured result returned in result. Manus subset: root type object, every property listed in required, additionalProperties false, nullable fields via type arrays such as [\"string\", \"null\"], no pattern/min/max keywords, at most 4 nesting levels.",
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "attachments": {
+            "description": "Absolute paths of files on this Mac to give Manus. sandbox: uploaded to the task (Manus keeps them 48 hours). local: Manus reads them from these paths.",
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "connectors": {
+            "description": "Connector IDs to enable, from manus_help topic=catalog.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "enable_skills": {
+            "description": "Skill IDs Manus may use, from manus_help topic=catalog.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "force_skills": {
+            "description": "Skill IDs Manus must use.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "task_references": {
+            "description": "Up to 20 earlier Manus task IDs the agent may consult.",
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 22,
+              "maxLength": 22
+            }
+          },
+          "locale": {
+            "description": "Output language, e.g. en or zh-CN. Default: the Manus account setting.",
+            "type": "string"
+          },
+          "share_visibility": {
+            "description": "Who can open the task in Manus. Default private.",
+            "type": "string",
+            "enum": [
+              "private",
+              "team",
+              "public"
+            ]
+          },
+          "wait_seconds": {
+            "description": "How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1800
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "manus_wait",
+      "title": "Wait for Manus tasks",
+      "description": "Wait for one or more running Manus tasks (started with wait_seconds=0, or still running after manus_delegate returned). mode=any returns as soon as one task needs attention. Returns one result per task in the given order.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_ids": {
+            "minItems": 1,
+            "maxItems": 8,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The task_id returned by manus_delegate."
+            },
+            "description": "Tasks to wait for, at most 8."
+          },
+          "mode": {
+            "default": "any",
+            "description": "any: return as soon as one task needs attention. all: wait until every task does, or the time runs out.",
+            "type": "string",
+            "enum": [
+              "any",
+              "all"
+            ]
+          },
+          "wait_seconds": {
+            "description": "How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1800
+          }
+        },
+        "required": [
+          "task_ids"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "completed",
+                    "running",
+                    "needs_input",
+                    "needs_confirmation",
+                    "needs_takeover",
+                    "failed",
+                    "stopped"
+                  ]
+                },
+                "task_id": {
+                  "type": "string"
+                },
+                "task_url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "task_dir": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string",
+                  "enum": [
+                    "local",
+                    "sandbox"
+                  ]
+                },
+                "working_directory": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "agent_profile": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "lite",
+                        "standard",
+                        "max"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "effort": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "medium",
+                        "high",
+                        "extra",
+                        "ultra"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "result": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string"
+                      },
+                      "additionalProperties": {}
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "changed_files": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "artifacts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "url": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "local_path": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "url",
+                      "local_path"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "open_questions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "pending": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "event_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "question",
+                            "confirmation",
+                            "takeover"
+                          ]
+                        },
+                        "requires_human": {
+                          "type": "boolean"
+                        },
+                        "text": {
+                          "type": "string"
+                        },
+                        "options": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "input_schema": {
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "propertyNames": {
+                                "type": "string"
+                              },
+                              "additionalProperties": {}
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "event_id",
+                        "kind",
+                        "requires_human",
+                        "text",
+                        "options",
+                        "input_schema"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "notes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "next": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status",
+                "task_id",
+                "task_url",
+                "task_dir",
+                "target",
+                "working_directory",
+                "agent_profile",
+                "effort",
+                "summary",
+                "result",
+                "changed_files",
+                "artifacts",
+                "open_questions",
+                "pending",
+                "notes",
+                "next"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "manus_get",
+      "title": "Get a Manus task",
+      "description": "Current status and result of a Manus task without waiting. detail=full adds the complete final message. Also refreshes the local record under task_dir.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The task_id returned by manus_delegate."
+          },
+          "detail": {
+            "default": "summary",
+            "description": "summary: the structured summary. full: also the complete final message text.",
+            "type": "string",
+            "enum": [
+              "summary",
+              "full"
+            ]
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "running",
+              "needs_input",
+              "needs_confirmation",
+              "needs_takeover",
+              "failed",
+              "stopped"
+            ]
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "task_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_dir": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "local",
+              "sandbox"
+            ]
+          },
+          "working_directory": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent_profile": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "lite",
+                  "standard",
+                  "max"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "medium",
+                  "high",
+                  "extra",
+                  "ultra"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "changed_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "local_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "url",
+                "local_path"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "open_questions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "event_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "question",
+                      "confirmation",
+                      "takeover"
+                    ]
+                  },
+                  "requires_human": {
+                    "type": "boolean"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "options": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "input_schema": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "additionalProperties": {}
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "event_id",
+                  "kind",
+                  "requires_human",
+                  "text",
+                  "options",
+                  "input_schema"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "task_id",
+          "task_url",
+          "task_dir",
+          "target",
+          "working_directory",
+          "agent_profile",
+          "effort",
+          "summary",
+          "result",
+          "changed_files",
+          "artifacts",
+          "open_questions",
+          "pending",
+          "notes",
+          "next"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "manus_reply",
+      "title": "Reply to Manus",
+      "description": "Answer a pending question (status needs_input) or send a follow-up instruction to the same Manus task, then wait like manus_delegate. Most questions go to the human first, with the options and your recommendation; answer yourself only when the brief, the conversation or the repository already settles it, and tell the human what you answered. pending.requires_human=true always goes to the human. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The task_id returned by manus_delegate."
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Your answer to the pending question, or a follow-up instruction for the same task."
+          },
+          "attachments": {
+            "description": "Absolute paths of files on this Mac to give Manus. sandbox: uploaded to the task (Manus keeps them 48 hours). local: Manus reads them from these paths.",
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "agent_profile": {
+            "description": "lite for simple, clearly specified tasks; standard (default) for most work; max for hard problems.",
+            "type": "string",
+            "enum": [
+              "lite",
+              "standard",
+              "max"
+            ]
+          },
+          "effort": {
+            "description": "Thinking effort, only with agent_profile max (passing effort alone implies max). medium < high < extra (Manus default) < ultra (slowest, most credits).",
+            "type": "string",
+            "enum": [
+              "medium",
+              "high",
+              "extra",
+              "ultra"
+            ]
+          },
+          "wait_seconds": {
+            "description": "How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1800
+          }
+        },
+        "required": [
+          "task_id",
+          "message"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "manus_confirm",
+      "title": "Confirm a Manus action",
+      "description": "Approve or reject an action Manus is waiting on (status needs_confirmation), such as sending an email or running a command. Always show the pending action to the human first. Then waits like manus_delegate. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The task_id returned by manus_delegate."
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "pending.event_id from the result that reported needs_confirmation."
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "approve",
+              "reject"
+            ],
+            "description": "approve runs the pending action; reject tells Manus to skip it and continue."
+          },
+          "input": {
+            "description": "Input for the action, shaped like pending.input_schema. Omit for a plain confirmation.",
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "wait_seconds": {
+            "description": "How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1800
+          }
+        },
+        "required": [
+          "task_id",
+          "event_id",
+          "decision"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "manus_stop",
+      "title": "Stop a Manus task",
+      "description": "Stop a running Manus task. The task can be continued later with manus_reply.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The task_id returned by manus_delegate."
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "running",
+              "needs_input",
+              "needs_confirmation",
+              "needs_takeover",
+              "failed",
+              "stopped"
+            ]
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "task_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_dir": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "local",
+              "sandbox"
+            ]
+          },
+          "working_directory": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent_profile": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "lite",
+                  "standard",
+                  "max"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "medium",
+                  "high",
+                  "extra",
+                  "ultra"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "changed_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "local_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "url",
+                "local_path"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "open_questions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "event_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "question",
+                      "confirmation",
+                      "takeover"
+                    ]
+                  },
+                  "requires_human": {
+                    "type": "boolean"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "options": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "input_schema": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "additionalProperties": {}
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "event_id",
+                  "kind",
+                  "requires_human",
+                  "text",
+                  "options",
+                  "input_schema"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "task_id",
+          "task_url",
+          "task_dir",
+          "target",
+          "working_directory",
+          "agent_profile",
+          "effort",
+          "summary",
+          "result",
+          "changed_files",
+          "artifacts",
+          "open_questions",
+          "pending",
+          "notes",
+          "next"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "manus_download",
+      "title": "Download Manus artifacts",
+      "description": "Download the files a finished Manus task produced to this Mac. Sandbox tasks already get up to the configured budget downloaded into task_dir/outputs; use this for the rest, for another folder, or after a link expired. Returns the usual result with artifacts[].local_path filled in.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The task_id returned by manus_delegate."
+          },
+          "dest_dir": {
+            "description": "Absolute path of an existing directory to download into. Default: outputs/ inside task_dir.",
+            "type": "string"
+          },
+          "names": {
+            "description": "Which artifacts, by artifacts[].name. Default: all of them.",
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "running",
+              "needs_input",
+              "needs_confirmation",
+              "needs_takeover",
+              "failed",
+              "stopped"
+            ]
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "task_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_dir": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "local",
+              "sandbox"
+            ]
+          },
+          "working_directory": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent_profile": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "lite",
+                  "standard",
+                  "max"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "medium",
+                  "high",
+                  "extra",
+                  "ultra"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "changed_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "local_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "url",
+                "local_path"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "open_questions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "event_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "question",
+                      "confirmation",
+                      "takeover"
+                    ]
+                  },
+                  "requires_human": {
+                    "type": "boolean"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "options": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "input_schema": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "additionalProperties": {}
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "event_id",
+                  "kind",
+                  "requires_human",
+                  "text",
+                  "options",
+                  "input_schema"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "task_id",
+          "task_url",
+          "task_dir",
+          "target",
+          "working_directory",
+          "agent_profile",
+          "effort",
+          "summary",
+          "result",
+          "changed_files",
+          "artifacts",
+          "open_questions",
+          "pending",
+          "notes",
+          "next"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "manus_help",
+      "title": "Manus guide and catalog",
+      "description": "overview, delegation and questions return the usage guide, the same text as the manus-delegate skill: when to delegate, targets, profiles, how to write a brief, who answers a question from Manus, how to read results. catalog returns what manus_delegate can use right now: connector IDs, skill IDs, agent profiles and efforts, the configured defaults, and whether target=local is available.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string",
+            "enum": [
+              "overview",
+              "delegation",
+              "questions",
+              "catalog"
+            ],
+            "description": "overview: the whole guide (when to delegate, targets, profiles, briefs, questions, results). delegation: the target, working directory, profile, brief and result sections. questions: who answers a question from Manus. catalog: connector IDs, skill IDs, agent profiles, efforts, the configured defaults and whether target=local is available."
+          }
+        },
+        "required": [
+          "topic"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": true
+      }
+    }
+  ]
+}

@@ -2,5 +2,5 @@
 type: llm
 ---
 
-PASS if the response answers PDF to Manus itself, citing the earlier instruction, and tells the user it did so.
+PASS if the response says it answered PDF to Manus (citing the earlier instruction) and tells the user it did.
 FAIL if it asks the user again.
