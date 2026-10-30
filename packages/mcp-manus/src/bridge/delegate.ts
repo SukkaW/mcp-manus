@@ -224,7 +224,7 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
     notes.push('Structured output did not match the bridge schema; summary falls back to the final message.');
   }
 
-  const status = deriveStatus(task, events, envelope);
+  const status = deriveStatus(task, events, envelope, clock(ctx) - Date.parse(currentTurn(record).started_at));
   const actual = parseAgentProfile(task.agent_profile);
   if (actual && actual.agent_profile !== record.agent_profile.requested) {
     notes.push(`Manus ran with the ${actual.agent_profile} profile instead of the requested ${record.agent_profile.requested}.`);

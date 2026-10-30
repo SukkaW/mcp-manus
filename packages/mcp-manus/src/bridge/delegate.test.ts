@@ -313,4 +313,12 @@ describe('bridge/delegate', () => {
     expect(JSON.stringify(result).length).toBeLessThanOrEqual(1500);
     expect(result.summary).toInclude('[truncated');
   });
+
+  it('reports a task that still shows waiting right after creation as running', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['waiting', 'running', 'stopped'];
+    const result = await createDelegation(createContext(root, fake), { prompt: 'Just created', target: 'sandbox' }, { waitSeconds: 0 });
+    expect(result.status).toEqual('running');
+    expect(result.pending).toEqual(null);
+  });
 });

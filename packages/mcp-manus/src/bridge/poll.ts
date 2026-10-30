@@ -66,9 +66,13 @@ export async function waitForTask(options: WaitForTaskOptions): Promise<WaitOutc
   for (;;) {
     if (options.signal?.aborted) return { task, settled: false, aborted: true };
 
+    // Only a fresh read is judged below: re-judging the last task seen while polls fail would let the
+    // stale-terminal grace accept a stopped that predates the outage.
+    let fresh: Task | undefined;
     try {
       // eslint-disable-next-line no-await-in-loop -- polling loop
-      task = (await options.client.taskDetail(options.taskId)).task;
+      fresh = (await options.client.taskDetail(options.taskId)).task;
+      task = fresh;
       failingSince = undefined;
     } catch (error) {
       if (!(error instanceof ManusApiError)) throw error;
@@ -80,16 +84,16 @@ export async function waitForTask(options: WaitForTaskOptions): Promise<WaitOutc
       if (!stillCreating && !ridingOutOutage) throw error;
     }
 
-    if (task) {
-      if (task.status === 'running') seenRunning = true;
-      if (!isActive(task)) {
-        let trustworthy = trustsTerminal(task, seenRunning, now() - startedAt);
-        if (trustworthy && task.status === 'waiting' && options.confirmWaiting) {
+    if (fresh) {
+      if (fresh.status === 'running') seenRunning = true;
+      if (!isActive(fresh)) {
+        let trustworthy = trustsTerminal(fresh, seenRunning, now() - startedAt);
+        if (trustworthy && fresh.status === 'waiting' && options.confirmWaiting) {
           waitingSince ??= now();
           // eslint-disable-next-line no-await-in-loop -- polling loop
           trustworthy = (await options.confirmWaiting()) || now() - waitingSince >= STALE_TERMINAL_GRACE_MS;
         }
-        if (trustworthy) return { task, settled: true, aborted: false };
+        if (trustworthy) return { task: fresh, settled: true, aborted: false };
       }
     }
 

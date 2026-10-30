@@ -159,16 +159,19 @@ describe('ManusClient', () => {
     }
   });
 
-  it('retries a GET after network failures, timeouts and 5xx, but never a POST', async () => {
+  it('retries a GET after network failures and 5xx, but never a POST or a timeout', async () => {
     const { client, calls, sleeps } = createClient([
       new TypeError('fetch failed'),
-      new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
       jsonResponse(503, { ok: false, error: { code: 'unavailable', message: 'later' } }),
       jsonResponse(200, { ok: true, user_id: 'u1' })
     ]);
     expect((await client.userMe()).user_id).toEqual('u1');
-    expect(calls.length).toEqual(4);
-    expect(sleeps.length).toEqual(3);
+    expect(calls.length).toEqual(3);
+    expect(sleeps.length).toEqual(2);
+
+    const timedOut = createClient([new DOMException('The operation was aborted due to timeout', 'TimeoutError'), jsonResponse(200, { ok: true, user_id: 'u1' })]);
+    await expect(timedOut.client.userMe()).toBeRejectedWith(ManusApiError, 'timeout');
+    expect(timedOut.calls.length).toEqual(1);
 
     const post = createClient([new TypeError('fetch failed'), jsonResponse(200, { ok: true, task_id: 'abc', task_url: 'u' })]);
     await expect(post.client.taskCreate({ message: { content: 'x' } })).toBeRejectedWith(ManusApiError, 'fetch failed');

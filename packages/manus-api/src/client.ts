@@ -81,13 +81,13 @@ interface RequestInit {
 }
 
 const MAX_RATE_LIMIT_RETRIES = 5;
-/** Network failures, timeouts and 5xx are retried for GET only: a POST that failed mid-flight may already have created the task or sent the message. */
+/**
+ * Network failures and 5xx are retried for GET only: a POST that failed mid-flight may already have
+ * created the task or sent the message. A request timeout is not retried either: the caller has
+ * already waited `timeoutMs`, and three more hangs would cost minutes.
+ */
 const MAX_TRANSIENT_RETRIES = 3;
 const MAX_BACKOFF_MS = 60000;
-
-function isTransientFailure(error: unknown): boolean {
-  return isNetworkError(error) || (error instanceof DOMException && error.name === 'TimeoutError');
-}
 const TRAILING_SLASHES = /\/+$/;
 
 function backoffMs(attempt: number, retryAfterHeader: string | null): number {
@@ -262,7 +262,7 @@ export class ManusClient {
         // eslint-disable-next-line no-await-in-loop -- sequential retry loop
         ({ res, text } = await (init.poll && this.options.pollQueue ? this.options.pollQueue.add(send) : send()));
       } catch (error) {
-        if (method === 'GET' && transientRetries < MAX_TRANSIENT_RETRIES && isTransientFailure(error)) {
+        if (method === 'GET' && transientRetries < MAX_TRANSIENT_RETRIES && isNetworkError(error)) {
           transientRetries++;
           // eslint-disable-next-line no-await-in-loop -- sequential retry loop
           await this.sleep(backoffMs(transientRetries, null));

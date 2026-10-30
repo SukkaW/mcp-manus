@@ -28,6 +28,11 @@ describe('bridge/poll', () => {
     expect(outcome.settled).toEqual(true);
     expect(client.calls()).toEqual(5);
 
+    // A stale stopped seen before the outage must not be accepted once the 90 s grace passes during it.
+    const staleThenDown = fakeTimers();
+    const stale = scriptedClient(['stopped', 'network']);
+    await expect(waitForTask({ client: stale, taskId: 't', deadline: staleThenDown.now() + 600000, requireRunningFirst: true, ...staleThenDown })).toBeRejectedWith(ManusApiError, 'fetch failed');
+
     const down = fakeTimers();
     const start = down.now();
     const outage = scriptedClient(['running', 'network']);

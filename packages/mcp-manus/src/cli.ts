@@ -1,5 +1,4 @@
 import { Argument, Command, CommanderError, InvalidArgumentError, Option } from '@commander-js/extra-typings';
-import { extractErrorMessage } from 'foxts/extract-error-message';
 import { AGENT_EFFORTS, AGENT_PROFILES } from 'manus-api';
 import picocolors from 'picocolors';
 import { runClean } from './commands/clean';
@@ -12,6 +11,7 @@ import { runSetup } from './commands/setup';
 import { runSync } from './commands/sync';
 import { runGet, runReply, runRun } from './commands/task';
 import { runWait } from './commands/wait';
+import { describeError } from './errors';
 import { HELP_TOPICS, packageVersion } from './guidance';
 
 function duration(value: string): number {
@@ -173,7 +173,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     // commander has already printed help, the version or its own error message.
     if (error instanceof CommanderError) return error.exitCode;
     // Every command fails with one line and exit 1; stack traces stay out of the terminal.
-    console.error(picocolors.red(extractErrorMessage(error) ?? 'Unknown error'));
+    console.error(picocolors.red(describeError(error)));
     return 1;
   }
 }

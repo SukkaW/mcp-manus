@@ -1,6 +1,7 @@
 import { lastEventOfType, pendingWaiting, wasStoppedByUser } from 'manus-api';
 import type { Task, TaskEvent } from 'manus-api';
 import type { Envelope } from './envelope';
+import { STALE_TERMINAL_GRACE_MS } from './poll';
 import type { BridgeStatus, PendingKind } from './result';
 
 /** Agent questions use `task.sendMessage`; these waiting types need the Manus UI or an external flow (task-lifecycle docs). */
@@ -31,9 +32,11 @@ function failedInCurrentTurn(events: readonly TaskEvent[]): boolean {
 
 /**
  * Maps the API state to the result status (design D9, D11; P0 G1 to G4). `events` must be in
- * ascending order.
+ * ascending order. `turnElapsedMs` is the time since the turn's API call returned: `task.detail`
+ * shows `waiting` for a moment right after `task.create`, so an unexplained waiting counts as
+ * running until the stale grace has passed, as in the poll loop.
  */
-export function deriveStatus(task: Task, events: readonly TaskEvent[], envelope: Envelope | undefined): BridgeStatus {
+export function deriveStatus(task: Task, events: readonly TaskEvent[], envelope: Envelope | undefined, turnElapsedMs: number): BridgeStatus {
   switch (task.status) {
     case 'running':
       return 'running';
@@ -42,7 +45,8 @@ export function deriveStatus(task: Task, events: readonly TaskEvent[], envelope:
     case 'waiting': {
       // Without a waiting `status_update` the bridge cannot tell what Manus waits for; only the user can look.
       const waiting = pendingWaiting(events);
-      return waiting ? WAITING_STATUS[classifyWaiting(waiting.waiting_for_event_type)] : 'needs_takeover';
+      if (waiting) return WAITING_STATUS[classifyWaiting(waiting.waiting_for_event_type)];
+      return turnElapsedMs < STALE_TERMINAL_GRACE_MS ? 'running' : 'needs_takeover';
     }
     case 'stopped': {
       if (task.has_running_background_jobs === true) return 'running';

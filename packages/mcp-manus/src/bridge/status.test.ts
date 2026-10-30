@@ -22,23 +22,24 @@ describe('bridge/status', () => {
   });
 
   it('maps running, error and waiting', () => {
-    expect(deriveStatus(task('running'), [], undefined)).toEqual('running');
-    expect(deriveStatus(task('error'), [], undefined)).toEqual('failed');
+    expect(deriveStatus(task('running'), [], undefined, Infinity)).toEqual('running');
+    expect(deriveStatus(task('error'), [], undefined, Infinity)).toEqual('failed');
     const asking = [user(), event('status_update', { status_update: { agent_status: 'waiting', status_detail: { waiting_for_event_type: 'messageAskUser' } } })];
-    expect(deriveStatus(task('waiting'), asking, undefined)).toEqual('needs_input');
+    expect(deriveStatus(task('waiting'), asking, undefined, Infinity)).toEqual('needs_input');
     const confirming = [user(), event('status_update', { status_update: { agent_status: 'waiting', status_detail: { waiting_for_event_type: 'gmailSendAction', waiting_for_event_id: 'R0ay' } } })];
-    expect(deriveStatus(task('waiting'), confirming, undefined)).toEqual('needs_confirmation');
-    expect(deriveStatus(task('waiting'), [user(), event('status_update', { status_update: { agent_status: 'running' } })], undefined)).toEqual('needs_takeover');
+    expect(deriveStatus(task('waiting'), confirming, undefined, Infinity)).toEqual('needs_confirmation');
+    expect(deriveStatus(task('waiting'), [user(), event('status_update', { status_update: { agent_status: 'running' } })], undefined, Infinity)).toEqual('needs_takeover');
+    expect(deriveStatus(task('waiting'), [user()], undefined, 1000)).toEqual('running');
   });
 
   it('maps stopped by the envelope outcome, the user_stop event and background jobs', () => {
-    expect(deriveStatus(task('stopped'), [user()], done)).toEqual('completed');
-    expect(deriveStatus(task('stopped'), [user()], undefined)).toEqual('completed');
-    expect(deriveStatus(task('stopped'), [user()], { ...done, outcome: 'needs_input' })).toEqual('needs_input');
-    expect(deriveStatus(task('stopped'), [user()], { ...done, outcome: 'blocked' })).toEqual('failed');
-    expect(deriveStatus(task('stopped'), [user(), event('user_stop')], done)).toEqual('stopped');
-    expect(deriveStatus(task('stopped'), [event('user_stop'), user()], done)).toEqual('completed');
-    expect(deriveStatus(task('stopped', { has_running_background_jobs: true }), [user()], done)).toEqual('running');
-    expect(deriveStatus(task('stopped'), [user(), event('error_message', { error_message: { content: 'boom' } })], undefined)).toEqual('failed');
+    expect(deriveStatus(task('stopped'), [user()], done, Infinity)).toEqual('completed');
+    expect(deriveStatus(task('stopped'), [user()], undefined, Infinity)).toEqual('completed');
+    expect(deriveStatus(task('stopped'), [user()], { ...done, outcome: 'needs_input' }, Infinity)).toEqual('needs_input');
+    expect(deriveStatus(task('stopped'), [user()], { ...done, outcome: 'blocked' }, Infinity)).toEqual('failed');
+    expect(deriveStatus(task('stopped'), [user(), event('user_stop')], done, Infinity)).toEqual('stopped');
+    expect(deriveStatus(task('stopped'), [event('user_stop'), user()], done, Infinity)).toEqual('completed');
+    expect(deriveStatus(task('stopped', { has_running_background_jobs: true }), [user()], done, Infinity)).toEqual('running');
+    expect(deriveStatus(task('stopped'), [user(), event('error_message', { error_message: { content: 'boom' } })], undefined, Infinity)).toEqual('failed');
   });
 });
