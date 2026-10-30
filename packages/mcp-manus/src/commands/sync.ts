@@ -1,6 +1,5 @@
 /* eslint-disable no-console -- CLI output */
 import process from 'node:process';
-import { parseArgs } from 'node:util';
 import { getTask } from '../bridge/delegate';
 import { resolvePaths } from '../config/paths';
 import { describeError } from '../errors';
@@ -9,11 +8,10 @@ import { listTasks } from '../records/task-record';
 
 const ACTIVE_RECORD_STATUSES = new Set(['running', 'needs_input', 'needs_confirmation', 'needs_takeover']);
 
-/** `mcp-manus sync <task_id> | --running`: refreshes local records from the API through the same path as `manus_get` (design D14.6 step 8). */
-export async function runSync(args: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
-  const { values, positionals } = parseArgs({ args: [...args], allowPositionals: true, options: { running: { type: 'boolean' } } });
+/** `mcp-manus sync <task_id> | --running` (no task_id): refreshes local records from the API through the same path as `manus_get` (design D14.6 step 8). */
+export async function runSync(taskId: string | undefined, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   let taskIds: string[];
-  if (values.running) {
+  if (taskId === undefined) {
     taskIds = [];
     const tasks = await listTasks(resolvePaths(env));
     for (let i = 0, len = tasks.length; i < len; i++) {
@@ -24,11 +22,8 @@ export async function runSync(args: readonly string[], env: NodeJS.ProcessEnv = 
       console.log('No running tasks on record.');
       return 0;
     }
-  } else if (positionals.length === 1) {
-    taskIds = positionals;
   } else {
-    console.error('Usage: mcp-manus sync <task_id> | --running');
-    return 1;
+    taskIds = [taskId];
   }
 
   const ctx = await createContextFactory(env)({ name: 'mcp-manus' });

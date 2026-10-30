@@ -28,8 +28,10 @@
   "author": "SukkaW <https://skk.moe>",
   "license": "MIT",
   "dependencies": {
+    "@commander-js/extra-typings": "^15.0.0",
     "@modelcontextprotocol/server": "^2.4.0",
     "atomically": "^2.1.1",
+    "commander": "^15.0.0",
     "foxts": "^5.9.1",
     "manus-api": "workspace:*",
     "zod": "^4.6.7"

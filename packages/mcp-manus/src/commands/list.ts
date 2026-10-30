@@ -1,7 +1,6 @@
 /* eslint-disable no-console -- CLI output */
 import path from 'node:path';
 import process from 'node:process';
-import { parseArgs } from 'node:util';
 import { resolvePaths } from '../config/paths';
 import { listTasks } from '../records/task-record';
 import type { ListedTask } from '../records/task-record';
@@ -47,19 +46,9 @@ export function formatTaskRows(root: string, tasks: readonly ListedTask[]): stri
 }
 
 /** `mcp-manus list [--status <s>] [--since <Nd|Nh>]` (design D14.9). */
-export async function runList(args: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
-  const { values } = parseArgs({ args: [...args], options: { status: { type: 'string' }, since: { type: 'string' } } });
-  const sinceMs = values.since === undefined ? undefined : parseDuration(values.since);
-  if (sinceMs === undefined && values.since !== undefined) {
-    console.error(`--since takes a number of days or hours, such as 7d or 12h, got "${values.since}".`);
-    return 1;
-  }
+export async function runList(filter: ListFilter, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const paths = resolvePaths(env);
-  const tasks = filterTasks(await listTasks(paths), { status: values.status, sinceMs });
-  if (tasks.length === 0) {
-    console.log('No tasks match.');
-    return 0;
-  }
-  console.log(formatTaskRows(paths.root, tasks));
+  const tasks = filterTasks(await listTasks(paths), filter);
+  console.log(tasks.length === 0 ? 'No tasks match.' : formatTaskRows(paths.root, tasks));
   return 0;
 }

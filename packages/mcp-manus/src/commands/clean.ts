@@ -2,7 +2,6 @@
 import { homedir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { parseArgs } from 'node:util';
 import { mkdir, rename, stat } from 'node:fs/promises';
 import { removeWorktree } from '../bridge/worktree';
 import { resolvePaths } from '../config/paths';
@@ -14,7 +13,6 @@ import { TASK_FILES } from '../records/layout';
 import { directorySize, formatBytes } from '../records/size';
 import { listTasks } from '../records/task-record';
 import type { ListedTask } from '../records/task-record';
-import { parseDuration } from './list';
 
 const FINISHED = new Set(['completed', 'failed', 'stopped', 'create_failed']);
 
@@ -89,15 +87,9 @@ export async function cleanTasks(paths: BridgePaths, options: CleanOptions): Pro
 }
 
 /** `mcp-manus clean --older-than <Nd|Nh> [--yes]` (design D14.9). */
-export async function runClean(args: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
-  const { values } = parseArgs({ args: [...args], options: { 'older-than': { type: 'string' }, yes: { type: 'boolean' } } });
-  const olderThanMs = values['older-than'] === undefined ? undefined : parseDuration(values['older-than']);
-  if (olderThanMs === undefined) {
-    console.error('Usage: mcp-manus clean --older-than <Nd|Nh> [--yes]');
-    return 1;
-  }
+export async function runClean(options: Pick<CleanOptions, 'olderThanMs' | 'yes'>, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const paths = resolvePaths(env);
-  const candidates = await cleanTasks(paths, { olderThanMs, yes: values.yes === true });
+  const candidates = await cleanTasks(paths, options);
   if (candidates.length === 0) {
     console.log('Nothing to clean.');
     return 0;
@@ -108,6 +100,6 @@ export async function runClean(args: readonly string[], env: NodeJS.ProcessEnv =
     total += bytes;
     console.log(`${outcome.toUpperCase().padEnd(7)}  ${formatBytes(bytes).padStart(9)}  ${task.record.status.padEnd(13)}  ${path.relative(paths.root, task.dir)}${detail ? `  ${detail}` : ''}`);
   }
-  console.log(`\n${candidates.length} task(s), ${formatBytes(total)}.${values.yes ? '' : ' Re-run with --yes to move them to the Trash.'}`);
+  console.log(`\n${candidates.length} task(s), ${formatBytes(total)}.${options.yes ? '' : ' Re-run with --yes to move them to the Trash.'}`);
   return candidates.some((candidate) => candidate.outcome === 'failed') ? 1 : 0;
 }
