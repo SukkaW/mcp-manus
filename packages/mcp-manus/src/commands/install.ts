@@ -8,6 +8,7 @@ import { resolvePaths } from '../config/paths';
 import { defaultExecFile } from '../credentials/exec';
 import type { ExecFile, ExecFileError } from '../credentials/exec';
 import { PROJECT_SNIPPET, SKILL_NAME, skillDir } from '../guidance';
+import { printChecks } from './report';
 
 /** The server's name in the Claude Code and Codex configurations. */
 export const MCP_SERVER_KEY = 'manus';
@@ -163,10 +164,7 @@ export async function runInstall(env: NodeJS.ProcessEnv = process.env): Promise<
     skillSource: skillDir()
   };
   const steps = await install(deps);
-  const width = Math.max(...steps.map((step) => step.name.length));
-  for (let i = 0, len = steps.length; i < len; i++) {
-    console.log(`${steps[i].level.toUpperCase().padEnd(4)}  ${steps[i].name.padEnd(width)}  ${steps[i].detail}`);
-  }
+  printChecks(steps);
   console.log(`\nServer command: ${deps.command.join(' ')}`);
   console.log('Restart your Claude Code and Codex sessions to pick this up.');
   console.log(`\nOptional snippet for a project's CLAUDE.md or AGENTS.md (fill in the brackets):\n\n${PROJECT_SNIPPET}`);

@@ -1,8 +1,8 @@
-/* eslint-disable no-console -- CLI output */
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import process, { stdin, stdout } from 'node:process';
-import { createInterface } from 'node:readline/promises';
+import { cancel, confirm, intro, isCancel, log, outro, select, text } from '@clack/prompts';
+import type { CANCEL_SYMBOL, Option } from '@clack/prompts';
 import { writeFile } from 'atomically';
 import { AGENT_EFFORTS, AGENT_PROFILES, ManusClient } from 'manus-api';
 import { defaultConfig, loadConfig, saveConfig } from '../config/config';
@@ -16,8 +16,30 @@ import { PROJECT_INSTRUCTION, PROJECT_NAME } from '../guidance';
 
 async function createProject(client: ManusClient): Promise<string> {
   const { project } = await client.projectCreate({ name: PROJECT_NAME, instruction: PROJECT_INSTRUCTION });
-  console.log(`Created Manus Project "${PROJECT_NAME}" (${project.id})`);
+  log.success(`Created Manus Project "${PROJECT_NAME}" (${project.id})`);
   return project.id;
+}
+
+/** Ctrl-C in any prompt ends setup; one throw replaces an `isCancel` check after every answer. */
+class SetupCancelledError extends Error {
+  constructor() {
+    super('Setup cancelled');
+    this.name = 'SetupCancelledError';
+  }
+}
+
+function answered<T>(value: T | typeof CANCEL_SYMBOL): T {
+  if (isCancel(value)) throw new SetupCancelledError();
+  return value;
+}
+
+async function ask(message: string, initialValue = ''): Promise<string> {
+  return answered(await text({ message, initialValue })).trim();
+}
+
+async function choose<T extends string>(message: string, options: readonly T[], initialValue: T): Promise<T> {
+  // Option<T> is a conditional type that stays unresolved for a generic T; every T here is a string.
+  return answered(await select({ message, options: options.map((value) => ({ value }) as Option<T>), initialValue }));
 }
 
 const ROOT_README = `# Manus MCP
@@ -44,28 +66,26 @@ export async function ensureRootReadme(paths: BridgePaths): Promise<boolean> {
 
 /** Interactive first-time configuration (design D15.3 and 6.3). Reads the key once to validate it; never prints or stores it. */
 export async function runSetup(env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  // Without a terminal the prompts never resolve and the process would end with exit 0 and nothing saved.
+  if (!stdin.isTTY) {
+    // eslint-disable-next-line no-console -- CLI output
+    console.error('mcp-manus setup needs an interactive terminal.');
+    return 1;
+  }
   const paths = resolvePaths(env);
   const config = await loadConfig(paths) ?? defaultConfig();
-  const rl = createInterface({ input: stdin, output: stdout });
-  // Closing stdin (Ctrl-D, or a pipe running dry) must end setup with an error, not a silent exit 0.
-  const closed = new AbortController();
-  rl.once('close', () => closed.abort());
 
-  const ask = async (question: string, fallback = ''): Promise<string> => {
-    const answer = (await rl.question(fallback ? `${question} [${fallback}]: ` : `${question}: `, { signal: closed.signal })).trim();
-    return answer || fallback;
+  // Ctrl-D closes clack's readline without settling the prompt; the event loop then drains with exit 0 and the cursor hidden.
+  const inputClosed = () => {
+    stdout.write('\u{1B}[?25h');
+    cancel('Input closed before setup finished. Nothing was saved.');
+    process.exitCode = 1;
   };
-  const choose = async <T extends string>(question: string, options: readonly T[], fallback: T): Promise<T> => {
-    for (;;) {
-      // eslint-disable-next-line no-await-in-loop -- interactive prompt
-      const answer = await ask(`${question} (${options.join('/')})`, fallback);
-      if ((options as readonly string[]).includes(answer)) return answer as T;
-      console.log(`Choose one of: ${options.join(', ')}`);
-    }
-  };
+  process.once('beforeExit', inputClosed);
 
+  intro('mcp-manus setup');
   try {
-    console.log(`Config file: ${paths.configFile}`);
+    log.info(`Config file: ${paths.configFile}`);
 
     config.credentials.source = await choose('API key source', ['keychain', '1password'], config.credentials.source);
 
@@ -79,17 +99,12 @@ export async function runSetup(env: NodeJS.ProcessEnv = process.env): Promise<nu
 
       const accounts = await listOpAccounts(opPath);
       if (accounts.length > 1) {
-        console.log('1Password accounts:');
-        for (let i = 0, len = accounts.length; i < len; i++) {
-          const account = accounts[i];
-          console.log(`  ${i + 1}. ${account.url ?? ''}  ${account.email ?? ''}  user ${account.user_uuid ?? ''}`);
-        }
-        const current = accounts.findIndex((account) => onepassword.account !== null && [account.url, account.user_uuid, account.account_uuid].includes(onepassword.account));
-        const picked = accounts.at(Number(await ask('Account number', current === -1 ? '' : String(current + 1))) - 1);
-        if (!picked) {
-          console.error('No such account.');
-          return 1;
-        }
+        const current = accounts.find((account) => onepassword.account !== null && [account.url, account.user_uuid, account.account_uuid].includes(onepassword.account));
+        const picked = answered(await select({
+          message: '1Password account',
+          options: accounts.map((account) => ({ value: account, label: `${account.url ?? ''}  ${account.email ?? ''}`, hint: `user ${account.user_uuid ?? ''}` })),
+          initialValue: current
+        }));
         // The user ID is unambiguous even when two accounts share a sign-in address.
         onepassword.account = picked.user_uuid ?? picked.account_uuid ?? picked.url ?? null;
       } else {
@@ -99,20 +114,21 @@ export async function runSetup(env: NodeJS.ProcessEnv = process.env): Promise<nu
       onepassword.reference = await ask('Secret reference (op://<vault>/<item>/<field>)', onepassword.reference ?? '');
     } else {
       const { service, account } = config.credentials.keychain;
-      console.log('Store the key in the macOS Keychain from your own terminal (the input is hidden):');
-      console.log(`\n  security add-generic-password -U -s ${service} -a ${account} -w\n`);
-      await ask('Press Enter when done');
+      log.step('Store the key in the macOS Keychain from your own terminal (the input is hidden):');
+      log.message(`security add-generic-password -U -s ${service} -a ${account} -w`);
+      if (!answered(await confirm({ message: 'Done storing the key?' }))) throw new SetupCancelledError();
     }
 
     const provider = createCredentialProvider(config.credentials, { env });
-    console.log(provider.source === 'env'
+    // No clack spinner here: its key handler ends the process with exit 0 on Ctrl-C.
+    log.step(provider.source === 'env'
       ? 'MANUS_API_KEY is set; validating that key instead of the configured source.'
       : `Reading the key from ${provider.source}${provider.source === '1password' ? ' (approve the 1Password prompt if it appears)' : ''}...`);
     await provider.getApiKey();
 
     const client = new ManusClient({ getApiKey: () => provider.getApiKey() });
     const me = await client.userMe();
-    console.log(`Manus API: ok, ${me.name ? `${me.name} (${me.user_id})` : me.user_id}`);
+    log.success(`Manus API: ok, ${me.name ? `${me.name} (${me.user_id})` : me.user_id}`);
 
     let desktop: string | undefined;
     try {
@@ -120,7 +136,7 @@ export async function runSetup(env: NodeJS.ProcessEnv = process.env): Promise<nu
     } catch {
       // Desktop storage unreadable; the user types the ID instead
     }
-    if (desktop) console.log(`Manus Desktop on this Mac reports device ID ${desktop}`);
+    if (desktop) log.info(`Manus Desktop on this Mac reports device ID ${desktop}`);
     const deviceId = await ask('Device ID for local tasks (empty to skip)', config.device_id ?? desktop ?? '');
     config.device_id = deviceId || null;
 
@@ -150,13 +166,12 @@ export async function runSetup(env: NodeJS.ProcessEnv = process.env): Promise<nu
 
     await saveConfig(paths, config);
     await ensureRootReadme(paths);
-    console.log(`Saved ${paths.configFile}`);
-    console.log('Next: run `mcp-manus doctor`.');
+    outro(`Saved ${paths.configFile}. Next: run \`mcp-manus doctor\`.`);
     return 0;
   } catch (error) {
-    console.error(closed.signal.aborted ? 'Input closed before setup finished. Nothing was saved.' : describeError(error));
+    cancel(error instanceof SetupCancelledError ? 'Setup cancelled. Nothing was saved.' : describeError(error));
     return 1;
   } finally {
-    rl.close();
+    process.off('beforeExit', inputClosed);
   }
 }

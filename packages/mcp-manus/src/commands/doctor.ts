@@ -20,14 +20,8 @@ import { packageVersion } from '../guidance';
 import { directorySize, formatBytes } from '../records/size';
 import { listTasks, readIndex } from '../records/task-record';
 import type { ListedTask } from '../records/task-record';
-
-type Level = 'ok' | 'warn' | 'fail' | 'skip';
-
-export interface Check {
-  name: string,
-  level: Level,
-  detail: string
-}
+import { printChecks } from './report';
+import type { Check } from './report';
 
 async function checkRoot(paths: BridgePaths): Promise<Check> {
   try {
@@ -98,14 +92,6 @@ async function checkDevice(config: BridgeConfig, env: NodeJS.ProcessEnv): Promis
   return desktop === deviceId
     ? { name: 'Device ID', level: 'ok', detail: `${deviceId}${override}, matches Manus Desktop` }
     : { name: 'Device ID', level: 'warn', detail: `${deviceId}${override} differs from Manus Desktop (${desktop})` };
-}
-
-function print(checks: Check[]): void {
-  const width = Math.max(...checks.map((check) => check.name.length));
-  for (let i = 0, len = checks.length; i < len; i++) {
-    const check = checks[i];
-    console.log(`${check.level.toUpperCase().padEnd(4)}  ${check.name.padEnd(width)}  ${check.detail}`);
-  }
 }
 
 /** `layout.json` must match the code (design D14.1); a newer layout means a newer mcp-manus wrote here. */
@@ -222,7 +208,7 @@ export async function runDoctor(env: NodeJS.ProcessEnv = process.env): Promise<n
   }
   if (!config) {
     if (checks.length === 1) checks.push({ name: 'Config', level: 'fail', detail: `${paths.configFile} not found. Run \`mcp-manus setup\`.` });
-    print(checks);
+    printChecks(checks);
     return 1;
   }
   checks.push({ name: 'Config', level: 'ok', detail: `${paths.configFile} (version ${config.version})` }, await checkLayout(paths));
@@ -278,6 +264,6 @@ export async function runDoctor(env: NodeJS.ProcessEnv = process.env): Promise<n
   const tasks = await listTasks(paths);
   appendArrayInPlace(checks, [await checkDefaultAttachments(config), await checkIndex(paths, tasks), await checkWorktrees(tasks), await checkManusIgnore(tasks), await checkSize(paths)]);
 
-  print(checks);
+  printChecks(checks);
   return checks.some((check) => check.level === 'fail') ? 1 : 0;
 }
