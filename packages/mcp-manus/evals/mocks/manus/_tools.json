@@ -1366,7 +1366,7 @@
     {
       "name": "manus_help",
       "title": "Manus guide and catalog",
-      "description": "overview, delegation and questions return the usage guide, the same text as the manus-delegate skill: when to delegate, targets, profiles, how to write a brief, who answers a question from Manus, how to read results. catalog returns what manus_delegate can use right now: connector IDs, skill IDs, agent profiles and efforts, the configured defaults, and whether target=local is available.",
+      "description": "overview, delegation and questions return the usage guide, the same text as the manus-delegate skill: when to delegate, targets, profiles, how to write a brief, who answers a question from Manus, how to read results. catalog returns what manus_delegate can use right now: connector IDs, skill IDs, agent profiles and efforts, the configured defaults, whether target=local is available, and the mcp-manus version.",
       "inputSchema": {
         "type": "object",
         "properties": {

@@ -19,7 +19,7 @@ Manus is a separate agent harness, not one of your tools. It has its own large l
 | `manus_stop`     | Stop a running task; `manus_reply` can continue it later.                                                                     |
 | `manus_delete`   | Remove a finished task from Manus once its result is recorded; the local record stays.                                        |
 | `manus_download` | Fetch artifacts of a finished task to this Mac.                                                                               |
-| `manus_help`     | `overview`, `delegation`, `questions`: this guide. `catalog`: connector IDs, skill IDs, profiles and the configured defaults. |
+| `manus_help`     | `overview`, `delegation`, `questions`: this guide. `catalog`: connector IDs, skill IDs, profiles, the configured defaults and the mcp-manus version. |
 
 Every tool except `manus_wait` returns one result object: `status`, `task_id`, `task_url`, `task_dir`, `target`, `working_directory`, `agent_profile`, `effort`, `credits`, `summary`, `result`, `changed_files`, `artifacts`, `open_questions`, `pending`, `notes`, `next`. `next` says what to do with that status. `manus_wait` returns `{ results: [...] }` in input order.
 
@@ -27,7 +27,7 @@ Statuses: `completed`, `running`, `needs_input`, `needs_confirmation`, `needs_ta
 
 ## Checking current usage
 
-The MCP server binary is also a CLI that carries this guide. Run `mcp-manus --help` for the commands, `mcp-manus <command> --help` for one command's options, and `mcp-manus help <topic>` for this guide (`overview`, `delegation`, `questions`) or the live `catalog`. When `mcp-manus` is not on PATH, run the command registered for the `manus` MCP server (`node .../dist/bin.js`) with the same arguments. `manus_help` returns the same text without leaving the conversation. Prefer these over memory when tool arguments or behavior matter.
+The MCP server binary is also a CLI that carries this guide. Run `mcp-manus --help` for the commands, `mcp-manus --version` for the installed version, `mcp-manus <command> --help` for one command's options, and `mcp-manus help <topic>` for this guide (`overview`, `delegation`, `questions`) or the live `catalog`. When `mcp-manus` is not on PATH, run the command registered for the `manus` MCP server (`node .../dist/bin.js`) with the same arguments. `manus_help` returns the same text without leaving the conversation. Prefer these over memory when tool arguments or behavior matter.
 
 ## When to delegate
 

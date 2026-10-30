@@ -9,6 +9,7 @@ import { FakeManus, fakeTimers } from '../../test/fake-manus';
 import type { BridgeContext } from '../bridge/delegate';
 import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
+import { packageVersion } from '../guidance';
 import { clientLabel } from './context';
 import type { McpClientInfo } from './context';
 import { normalizeClientName } from '../records/layout';
@@ -68,10 +69,12 @@ describe('mcp/server', () => {
   it('returns the catalog', async () => {
     const result = await client.callTool({ name: 'manus_help', arguments: { topic: 'catalog' } });
     expect(result.isError).not.toEqual(true);
-    const catalog = result.structuredContent as { connectors: Array<{ id: string }>, skills: Array<{ id: string }>, local_target_available: boolean };
+    const catalog = result.structuredContent as { connectors: Array<{ id: string }>, skills: Array<{ id: string }>, local_target_available: boolean, version: string };
     expect(catalog.connectors[0].id).toEqual('gmail');
     expect(catalog.skills[0].id).toEqual('skill-1');
     expect(catalog.local_target_available).toEqual(false);
+    expect(catalog.version).toEqual(packageVersion());
+    expect(client.getInstructions() ?? '').toInclude(`This server is mcp-manus ${packageVersion()}.`);
   });
 
   it('returns the guide topics as text without touching the API', async () => {

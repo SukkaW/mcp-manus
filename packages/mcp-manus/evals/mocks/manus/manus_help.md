@@ -41,5 +41,6 @@
     "locale": null,
     "share_visibility": "private"
   },
-  "local_target_available": true
+  "local_target_available": true,
+  "version": "0.1.0-beta.2"
 }

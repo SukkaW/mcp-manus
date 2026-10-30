@@ -2,13 +2,21 @@ import { glob, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'mocha';
 import { expect } from 'earl';
-import { HELP_TOPICS, helpText, INSTRUCTIONS, packageRoot, parseSkill, PROJECT_INSTRUCTION, PROJECT_SNIPPET, readSkill, sections, SKILL_NAME, TOPIC_SECTIONS } from '.';
+import { HELP_TOPICS, helpText, INSTRUCTIONS, packageRoot, packageVersion, parseSkill, PROJECT_INSTRUCTION, PROJECT_SNIPPET, readSkill, sections, SKILL_NAME, TOPIC_SECTIONS } from '.';
 
 /** The YAML block scalar the eval generator writes: `append_system_prompt: |` followed by two-space indented lines. */
 const SYSTEM_PROMPT_BLOCK = /append_system_prompt: \|\n((?: {2}.*\n)+)/;
 
+const SEMVER_PREFIX = /^\d+\.\d+\.\d+/;
+
 describe('guidance', () => {
   const skill = readSkill(packageRoot());
+
+  it('reads the package version from package.json', async () => {
+    const manifest = JSON.parse(await readFile(path.join(packageRoot(), 'package.json'), 'utf8')) as { version: string };
+    expect(packageVersion()).toEqual(manifest.version);
+    expect(packageVersion()).toMatchRegex(SEMVER_PREFIX);
+  });
 
   it('reads the skill frontmatter and keeps within the host limits', () => {
     expect(skill.name).toEqual(SKILL_NAME);

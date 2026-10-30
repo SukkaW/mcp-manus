@@ -8,7 +8,7 @@ import { runMcp } from './commands/mcp';
 import { runSetup } from './commands/setup';
 import { runSync } from './commands/sync';
 import { runGet, runReply, runRun } from './commands/task';
-import { HELP_TOPICS } from './guidance';
+import { HELP_TOPICS, packageVersion } from './guidance';
 
 interface Command {
   summary: string,
@@ -96,7 +96,7 @@ const USAGE = `Usage: mcp-manus <command>
 Commands:
 ${Object.entries(COMMANDS).map(([name, command]) => `  ${name.padEnd(8)} ${command.summary}`).join('\n')}
 
-Run mcp-manus <command> --help for details about one command.
+Run mcp-manus <command> --help for details about one command, mcp-manus --version for the installed version.
 
 Environment:
   MANUS_MCP_ROOT    Root directory (default: ~/Manus MCP)
@@ -105,6 +105,7 @@ Environment:
 `;
 
 const HELP_FLAGS = new Set(['--help', '-h']);
+const VERSION_FLAGS = new Set(['--version', '-v']);
 
 /** The command is the first bare word; everything else goes to the command, which parses its own options. */
 function parse(argv: readonly string[]): { command: string | undefined, args: string[], help: boolean } {
@@ -125,6 +126,10 @@ const NO_ARGUMENTS = new Set(['setup', 'doctor', 'install', 'mcp']);
 export async function runCli(argv: readonly string[]): Promise<number> {
   const parsed = parse(argv);
 
+  if (parsed.command === undefined && argv.some((arg) => VERSION_FLAGS.has(arg))) {
+    console.log(packageVersion());
+    return 0;
+  }
   if (parsed.help && parsed.command !== undefined && Object.hasOwn(COMMANDS, parsed.command)) {
     console.log(COMMANDS[parsed.command].usage);
     return 0;

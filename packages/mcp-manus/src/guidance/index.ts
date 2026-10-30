@@ -49,6 +49,11 @@ export function packageRoot(from = __dirname): string {
 
 export const skillDir = (root = packageRoot()): string => path.join(root, 'skills', SKILL_NAME);
 
+/** This package's version, from its own `package.json`; hosts and agents ask for it after an upgrade. */
+export function packageVersion(root = packageRoot()): string {
+  return (JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as { version: string }).version;
+}
+
 export interface Skill {
   name: string,
   description: string,

@@ -8,13 +8,13 @@ import type { BridgeContext, StartedTurn, WaitControls } from '../bridge/delegat
 import { confirmInputSchema, delegateInputSchema, deleteInputSchema, downloadInputSchema, getInputSchema, helpInputSchema, replyInputSchema, stopInputSchema, waitInputSchema } from '../bridge/params';
 import { bridgeResultListSchema, bridgeResultSchema } from '../bridge/result';
 import { describeError } from '../errors';
-import { helpText, INSTRUCTIONS } from '../guidance';
+import { helpText, INSTRUCTIONS, packageVersion } from '../guidance';
 import type { ContextFactory, McpClientInfo } from './context';
 import { clientWantsTask, registerTaskHandlers, taskHandle, toolResultOf } from './tasks';
 import { literal } from 'foxts/literal';
 
 export const SERVER_NAME = 'mcp-manus';
-export const SERVER_VERSION = '0.0.0';
+export const SERVER_VERSION = packageVersion();
 
 export interface ServerDeps {
   getContext: ContextFactory
@@ -65,7 +65,7 @@ function clientInfoOf(ctx: ServerContext, server: McpServer): McpClientInfo | un
 }
 
 export function createServer(deps: ServerDeps): McpServer {
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: `${INSTRUCTIONS} This server is mcp-manus ${SERVER_VERSION}.` });
 
   const bridgeContext = (ctx: ServerContext): Promise<BridgeContext> => deps.getContext(clientInfoOf(ctx, server));
 
@@ -171,7 +171,7 @@ export function createServer(deps: ServerDeps): McpServer {
 
   server.registerTool('manus_help', {
     title: 'Manus guide and catalog',
-    description: 'overview, delegation and questions return the usage guide, the same text as the manus-delegate skill: when to delegate, targets, profiles, how to write a brief, who answers a question from Manus, how to read results. catalog returns what manus_delegate can use right now: connector IDs, skill IDs, agent profiles and efforts, the configured defaults, and whether target=local is available.',
+    description: 'overview, delegation and questions return the usage guide, the same text as the manus-delegate skill: when to delegate, targets, profiles, how to write a brief, who answers a question from Manus, how to read results. catalog returns what manus_delegate can use right now: connector IDs, skill IDs, agent profiles and efforts, the configured defaults, whether target=local is available, and the mcp-manus version.',
     inputSchema: helpInputSchema,
     annotations: { readOnlyHint: true, openWorldHint: true }
   }, (input, ctx) => {

@@ -8,6 +8,7 @@ import { resolveAgentProfile } from '../agent-profile';
 import { resolveDeviceId } from '../config/config';
 import { BridgeError } from '../errors';
 import type { BridgeConfig } from '../config/config';
+import { packageVersion } from '../guidance';
 import type { BridgePaths } from '../config/paths';
 import { localIsoString, TASK_FILES } from '../records/layout';
 import type { ClientName } from '../records/layout';
@@ -617,7 +618,9 @@ export interface Catalog {
   agent_profiles: readonly string[],
   efforts: readonly string[],
   defaults: BridgeConfig['defaults'],
-  local_target_available: boolean
+  local_target_available: boolean,
+  /** The mcp-manus version serving this catalog. */
+  version: string
 }
 
 export async function catalog(ctx: BridgeContext): Promise<Catalog> {
@@ -639,6 +642,7 @@ export async function catalog(ctx: BridgeContext): Promise<Catalog> {
     agent_profiles: ['lite', 'standard', 'max'],
     efforts: ['medium', 'high', 'extra', 'ultra'],
     defaults: ctx.config.defaults,
-    local_target_available: resolveDeviceId(ctx.config, ctx.env) !== null
+    local_target_available: resolveDeviceId(ctx.config, ctx.env) !== null,
+    version: packageVersion()
   };
 }
