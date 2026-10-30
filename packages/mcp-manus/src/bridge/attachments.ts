@@ -126,7 +126,10 @@ export function withFileParts(prompt: string, uploaded: readonly UploadedAttachm
   return parts;
 }
 
-/** Local tasks read the files where they are; an upload would land outside the working directory (P0 T10b). */
+/**
+ * Local tasks also get the paths: the upload lands outside the working directory (P0 T10b), while the paths
+ * point at the live copies. The upload is what survives when Manus moves the task to another machine.
+ */
 export function withLocalPaths(prompt: string, files: readonly ResolvedAttachment[]): string {
   return `${prompt}\n\nAttached files on this Mac (read them from these paths):\n${files.map((file) => `- ${file.path}`).join('\n')}`;
 }

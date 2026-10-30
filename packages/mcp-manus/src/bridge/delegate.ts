@@ -79,16 +79,12 @@ function sleeper(ctx: BridgeContext): ((ms: number) => Promise<void>) | undefine
   return sleep && ((ms) => sleep(ms, undefined));
 }
 
-/** Sandbox tasks get the files as content parts, local tasks the paths in the text (design D5). */
+/** Every target gets the files as content parts; local tasks also get the paths in the text (design D5). */
 async function attachFiles(ctx: BridgeContext, target: 'local' | 'sandbox', prompt: string, files: readonly ResolvedAttachment[], record: TaskRecord): Promise<Message['content']> {
   if (files.length === 0) return prompt;
-  if (target === 'local') {
-    appendArrayInPlace(record.attachments, files.map((file) => ({ path: file.path, file_id: null, bytes: file.bytes, ...(file.source && { source: file.source }) })));
-    return withLocalPaths(prompt, files);
-  }
   const uploaded = await uploadAttachments(ctx.client, files, sleeper(ctx));
   appendArrayInPlace(record.attachments, uploaded.map(({ path: filePath, file_id, bytes }, i) => ({ path: filePath, file_id, bytes, ...(files[i].source && { source: files[i].source }) })));
-  return withFileParts(prompt, uploaded);
+  return withFileParts(target === 'local' ? withLocalPaths(prompt, files) : prompt, uploaded);
 }
 
 function firstLine(text: string): string {

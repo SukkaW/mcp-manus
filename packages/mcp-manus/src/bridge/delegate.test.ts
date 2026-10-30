@@ -149,8 +149,9 @@ describe('bridge/delegate', () => {
 
     const result = await createDelegation(ctx, { prompt: 'Do it', working_directory: path.join(repo, 'src'), attachments: [rules] }, { waitSeconds: 0 });
     const create = fake.requests.find((request) => request.pathname === '/v2/task.create')!;
-    const content = (create.body!.message as { content: string }).content;
-    expect(content).toEqual(`Do it\n\nAttached files on this Mac (read them from these paths):\n- ${await realpath(rules)}\n- ${await realpath(path.join(repo, 'MANUS.md'))}\n- ${await realpath(path.join(repo, 'src', 'AGENTS.md'))}`);
+    const content = (create.body!.message as { content: Array<{ type: string, text?: string, filename?: string }> }).content;
+    expect(content[0].text).toEqual(`Do it\n\nAttached files on this Mac (read them from these paths):\n- ${await realpath(rules)}\n- ${await realpath(path.join(repo, 'MANUS.md'))}\n- ${await realpath(path.join(repo, 'src', 'AGENTS.md'))}`);
+    expect(content.slice(1).map((part) => part.filename)).toEqual(['rules.md', 'MANUS.md', 'AGENTS.md']);
     const record = JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.record), 'utf8')) as { attachments: Array<{ path: string, source?: string }> };
     // The call listed rules.md itself, so it is not counted as a default; MANUS.md came from the repository root.
     expect(record.attachments.map((attachment) => attachment.source ?? 'call')).toEqual(['call', 'rules', 'rules']);
@@ -158,7 +159,7 @@ describe('bridge/delegate', () => {
 
     const sandbox = await createDelegation(ctx, { prompt: 'Cloud', target: 'sandbox' }, { waitSeconds: 0 });
     expect(sandbox.notes).toEqual(['Attached automatically: rules.md (defaults.attachments).']);
-    expect(fake.uploads.size).toEqual(1);
+    expect(fake.uploads.size).toEqual(4);
     ctx.config.defaults.attachments = [path.join(root, 'missing.md')];
     await rejects(createDelegation(ctx, { prompt: 'x', target: 'sandbox' }, { waitSeconds: 0 }), 'defaults.attachments[0] does not exist');
   });
@@ -252,7 +253,7 @@ describe('bridge/delegate', () => {
     await rejects(getTask(ctx, 'UNKNOWN', 'summary'), 'No local record');
   });
 
-  it('uploads attachments for sandbox tasks and lists their paths for local ones', async () => {
+  it('uploads attachments for every target and also lists their paths for local tasks', async () => {
     const fake = new FakeManus();
     const ctx = createContext(root, fake);
     const file = path.join(root, 'notes.txt');
@@ -265,10 +266,15 @@ describe('bridge/delegate', () => {
     const record = JSON.parse(await readFile(path.join(sandbox.task_dir, TASK_FILES.record), 'utf8')) as { attachments: unknown };
     expect(record.attachments).toEqual([{ path: realFile, file_id: 'file-1', bytes: 2 }]);
 
-    await createDelegation(ctx, { prompt: 'Read it', target: 'local', attachments: [file] }, { waitSeconds: 600 });
+    const localTask = await createDelegation(ctx, { prompt: 'Read it', target: 'local', attachments: [file] }, { waitSeconds: 600 });
     const local = fake.requests.findLast((request) => request.pathname === '/v2/task.create')!;
-    expect((local.body!.message as { content: unknown }).content).toEqual(`Read it\n\nAttached files on this Mac (read them from these paths):\n- ${realFile}`);
-    expect(fake.requests.filter((request) => request.pathname === '/v2/file.upload')).toHaveLength(1);
+    expect((local.body!.message as { content: unknown }).content).toEqual([
+      { type: 'text', text: `Read it\n\nAttached files on this Mac (read them from these paths):\n- ${realFile}` },
+      { type: 'file', file_id: 'file-2', filename: 'notes.txt' }
+    ]);
+    const localRecord = JSON.parse(await readFile(path.join(localTask.task_dir, TASK_FILES.record), 'utf8')) as { attachments: unknown };
+    expect(localRecord.attachments).toEqual([{ path: realFile, file_id: 'file-2', bytes: 2 }]);
+    expect(fake.requests.filter((request) => request.pathname === '/v2/file.upload')).toHaveLength(2);
 
     await rejects(createDelegation(ctx, { prompt: 'x', target: 'sandbox', attachments: ['relative.txt'] }, { waitSeconds: 0 }), 'attachments[0] must be an absolute path');
   });

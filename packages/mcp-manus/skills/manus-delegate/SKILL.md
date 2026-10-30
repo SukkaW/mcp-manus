@@ -85,7 +85,7 @@ Manus does not see this conversation. The `prompt` is the whole brief:
 
 Options:
 
-- `attachments`: absolute paths of files Manus needs, at most 20. `sandbox` uploads them (Manus keeps them 48 hours); `local` passes the paths. Two kinds of files are attached on their own and must not be listed again: the files in `defaults.attachments` of the mcp-manus config, and `MANUS.md` or `AGENTS.md` in `working_directory` or at its repository root (`CLAUDE.md` is not). The result's `notes` names them.
+- `attachments`: absolute paths of files Manus needs, at most 20. They are uploaded to the task (Manus keeps them 48 hours), so they stay readable if Manus moves the task to another machine; `local` tasks also get the paths to the live copies. Two kinds of files are attached on their own and must not be listed again: the files in `defaults.attachments` of the mcp-manus config, and `MANUS.md` or `AGENTS.md` in `working_directory` or at its repository root (`CLAUDE.md` is not). The result's `notes` names them.
 - `output_schema`: a JSON Schema when you need a machine-readable `result` (root object, every property in `required`, `additionalProperties: false`, at most 4 nesting levels).
 - `connectors`, `enable_skills`, `force_skills`: IDs from the catalog.
 - `task_references`: up to 20 earlier Manus task IDs to consult.

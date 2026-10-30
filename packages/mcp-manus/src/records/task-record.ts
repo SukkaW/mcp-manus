@@ -21,7 +21,7 @@ export interface TaskTurn {
   cancelled_at: string | null
 }
 
-/** An input file given to the task: uploaded for sandbox tasks, referenced by path for local ones (design D5). */
+/** An input file given to the task, uploaded for every target; local tasks also see its path (design D5). */
 export interface RecordedAttachment {
   path: string,
   file_id: string | null,
