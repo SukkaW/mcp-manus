@@ -51,6 +51,8 @@ export interface BridgeContext {
   log?: Logger,
   /** Runs `git` for worktrees; injected by tests. */
   execFile?: ExecFile,
+  /** Set by the MCP server: keeps syncing a task that is still running after a call returned (design D16). */
+  follow?: (ctx: BridgeContext, loaded: LoadedTask) => void,
   /** Injected by tests to run the wait loop against a fake clock. */
   timers?: Pick<WaitForTaskOptions, 'now' | 'sleep'>
 }
@@ -349,7 +351,9 @@ async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: Wait
     });
     task = outcome.task;
   }
-  return syncTask(ctx, loaded, { task, fetchEvents: false });
+  const result = await syncTask(ctx, loaded, { task, fetchEvents: false });
+  if (result.status === 'running') ctx.follow?.(ctx, loaded);
+  return result;
 }
 
 function describeCreateFailure(error: unknown, target: 'local' | 'sandbox'): BridgeError {
@@ -505,7 +509,11 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
       if (mode === 'any' && outcome.settled) stopOthers.abort();
       return outcome;
     }));
-    return await Promise.all(loaded.map((entry, i) => syncTask(ctx, entry, { task: outcomes[i].task, fetchEvents: outcomes[i].settled })));
+    const results = await Promise.all(loaded.map((entry, i) => syncTask(ctx, entry, { task: outcomes[i].task, fetchEvents: outcomes[i].settled })));
+    for (let i = 0, len = results.length; i < len; i++) {
+      if (results[i].status === 'running') ctx.follow?.(ctx, loaded[i]);
+    }
+    return results;
   } finally {
     controls.signal?.removeEventListener('abort', onAbort);
   }

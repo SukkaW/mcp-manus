@@ -111,7 +111,7 @@ export function createServer(deps: ServerDeps): McpServer {
 
   server.registerTool('manus_wait', {
     title: 'Wait for Manus tasks',
-    description: 'Wait for one or more running Manus tasks (started with wait_seconds=0, or still running after manus_delegate returned). mode=any returns as soon as one task needs attention. Returns one result per task in the given order.',
+    description: 'Wait for one or more running Manus tasks (started with wait_seconds=0, or still running after manus_delegate returned). mode=any returns as soon as one task needs attention. Returns one result per task in the given order. This call blocks the session; to keep working meanwhile, invoke `mcp-manus` CLI with `mcp-manus wait <task_id>` in a background shell instead and call manus_get when it exits.',
     inputSchema: waitInputSchema,
     outputSchema: bridgeResultListSchema,
     annotations: { readOnlyHint: true, openWorldHint: true }

@@ -1,4 +1,6 @@
-import { mkdir, mkdtemp, readFile, rm, utimes } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'mocha';
@@ -101,5 +103,13 @@ describe('records/task-record', () => {
     const old = new Date(Date.now() - 120000);
     await utimes(stale, old, old);
     expect(await withTaskLock(paths, 'lock02', () => Promise.resolve('ran'))).toEqual('ran');
+
+    // A fresh lock whose owner has exited (a killed server) is cleared at once.
+    const child = spawn('true');
+    await once(child, 'exit');
+    const orphaned = path.join(locksDir(paths), 'lock03.lock');
+    await mkdir(orphaned, { recursive: true });
+    await writeFile(path.join(orphaned, 'pid'), String(child.pid));
+    expect(await withTaskLock(paths, 'lock03', () => Promise.resolve('ran'))).toEqual('ran');
   });
 });

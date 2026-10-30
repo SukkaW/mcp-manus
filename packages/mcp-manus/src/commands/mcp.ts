@@ -9,7 +9,7 @@ import { createServer } from '../mcp/server';
  * print to it; diagnostics go to stderr. The process ends when the client closes stdin.
  */
 export function runMcp(env: NodeJS.ProcessEnv = process.env): Promise<number> {
-  const getContext = createContextFactory(env);
+  const getContext = createContextFactory(env, { follow: true });
   serveStdio(() => createServer({ getContext }), {
     onerror(error) {
       // eslint-disable-next-line no-console -- stderr is the only diagnostics channel of a stdio server

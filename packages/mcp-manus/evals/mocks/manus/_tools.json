@@ -138,7 +138,7 @@
     {
       "name": "manus_wait",
       "title": "Wait for Manus tasks",
-      "description": "Wait for one or more running Manus tasks (started with wait_seconds=0, or still running after manus_delegate returned). mode=any returns as soon as one task needs attention. Returns one result per task in the given order.",
+      "description": "Wait for one or more running Manus tasks (started with wait_seconds=0, or still running after manus_delegate returned). mode=any returns as soon as one task needs attention. Returns one result per task in the given order. This call blocks the session; to keep working on something else while Manus is still running the tasks, use `mcp-manus wait <task_id>... [--mode any|all] [--timeout N]` in a background shell instead and call manus_get when it exits.",
       "inputSchema": {
         "type": "object",
         "properties": {

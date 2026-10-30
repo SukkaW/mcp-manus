@@ -1,5 +1,6 @@
 import { appendFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
+import process from 'node:process';
 import { writeFile } from 'atomically';
 import { wait } from 'foxts/wait';
 import type { AgentEffort, AgentProfile, TaskEvent } from 'manus-api';
@@ -74,6 +75,8 @@ export interface TaskRecord {
   deleted_at: string | null,
   /** ID of the newest event in `.raw/messages.jsonl`. */
   event_cursor: string | null,
+  /** The MCP server process that keeps syncing this record while the task runs; `mcp-manus wait` watches the file while that pid is alive. */
+  follower: { pid: number, started_at: string } | null,
   error: string | null
 }
 
@@ -106,7 +109,7 @@ export async function createTaskDirectory(paths: BridgePaths, client: ClientName
   throw new Error(`Could not allocate a task directory under ${monthDir}`);
 }
 
-export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'worktree' | 'credits' | 'attachments' | 'outputs' | 'turn' | 'status' | 'last_synced_at' | 'deleted_at' | 'event_cursor' | 'error'>): TaskRecord {
+export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'worktree' | 'credits' | 'attachments' | 'outputs' | 'turn' | 'status' | 'last_synced_at' | 'deleted_at' | 'event_cursor' | 'follower' | 'error'>): TaskRecord {
   return {
     layout_version: LAYOUT_VERSION,
     ...init,
@@ -121,6 +124,7 @@ export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id
     last_synced_at: null,
     deleted_at: null,
     event_cursor: null,
+    follower: null,
     error: null
   };
 }
@@ -134,12 +138,12 @@ export function writeTaskRecord(dir: string, record: TaskRecord): Promise<void> 
   return writeFile(path.join(dir, TASK_FILES.record), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
 }
 
-type StoredRecord = Omit<TaskRecord, 'worktree' | 'credits' | 'attachments' | 'outputs' | 'turn' | 'deleted_at'> & Partial<Pick<TaskRecord, 'worktree' | 'credits' | 'attachments' | 'outputs' | 'turn' | 'deleted_at'>>;
+type StoredRecord = Omit<TaskRecord, 'worktree' | 'credits' | 'attachments' | 'outputs' | 'turn' | 'deleted_at' | 'follower'> & Partial<Pick<TaskRecord, 'worktree' | 'credits' | 'attachments' | 'outputs' | 'turn' | 'deleted_at' | 'follower'>>;
 
 /** Records written before the async path, downloads, worktrees and deletion existed lack the newer fields. */
 export async function readTaskRecord(dir: string): Promise<TaskRecord> {
   const stored = JSON.parse(await readFile(path.join(dir, TASK_FILES.record), 'utf8')) as StoredRecord;
-  return { ...stored, worktree: stored.worktree ?? null, credits: stored.credits ?? null, attachments: stored.attachments ?? [], outputs: stored.outputs ?? null, turn: stored.turn ?? null, deleted_at: stored.deleted_at ?? null };
+  return { ...stored, worktree: stored.worktree ?? null, credits: stored.credits ?? null, attachments: stored.attachments ?? [], outputs: stored.outputs ?? null, turn: stored.turn ?? null, deleted_at: stored.deleted_at ?? null, follower: stored.follower ?? null };
 }
 
 /** Where Manus works for a local task: the caller's directory, the task's worktree, or its own workspace (design D14.5). */
@@ -314,10 +318,20 @@ export async function findTaskDir(paths: BridgePaths, taskId: string): Promise<s
   return undefined;
 }
 
-/** A lock held longer than this is treated as left behind by a dead process (design D14.7). */
+/** A lock held longer than this, or whose owner pid has exited, is treated as left behind by a dead process (design D14.7). */
 const LOCK_STALE_MS = 60000;
 const LOCK_WAIT_MS = 15000;
 const LOCK_POLL_MS = 250;
+
+/** `kill -0` only probes; false once the pid has exited. */
+export function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** One writer per task directory, across mcp-manus processes (design D14.7). */
 export async function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: () => Promise<T>): Promise<T> {
@@ -329,18 +343,24 @@ export async function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: (
     try {
       // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
       await mkdir(lock);
+      // eslint-disable-next-line no-await-in-loop -- runs once, after the exclusive mkdir succeeded
+      await writeFile(path.join(lock, 'pid'), String(process.pid), { mode: 0o600 });
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
     let age: number;
+    let owner: number;
     try {
       // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
       age = Date.now() - (await stat(lock)).mtimeMs;
+      // The pid file lands right after mkdir; a lock seen without one is judged by age alone.
+      // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
+      owner = Number(await readFile(path.join(lock, 'pid'), 'utf8').catch(() => '0'));
     } catch {
       continue;
     }
-    if (age > LOCK_STALE_MS) {
+    if (age > LOCK_STALE_MS || (owner > 0 && !processAlive(owner))) {
       // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
       await rm(lock, { recursive: true, force: true });
       continue;

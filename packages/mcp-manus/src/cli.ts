@@ -11,6 +11,7 @@ import { runMcp } from './commands/mcp';
 import { runSetup } from './commands/setup';
 import { runSync } from './commands/sync';
 import { runGet, runReply, runRun } from './commands/task';
+import { runWait } from './commands/wait';
 import { HELP_TOPICS, packageVersion } from './guidance';
 
 function duration(value: string): number {
@@ -98,6 +99,15 @@ Fetches the task's current state and events, updates task.json and, once the tas
       if ((taskId === undefined) === (options.running !== true)) command.error('Pass a task_id or --running.');
       exit(await runSync(taskId));
     });
+
+  program.command('wait')
+    .description('Wait for running tasks from a background shell, without an API call while the server follows them')
+    .argument('<task_id...>')
+    .addOption(new Option('--mode <mode>', 'any returns as soon as one task has settled').choices(['any', 'all']).default('all'))
+    .option('--timeout <seconds>', 'Give up after this long; the tasks keep running', seconds)
+    .addHelpText('after', `
+Watches each task's task.json while an mcp-manus server process follows the task (every manus_delegate, manus_reply, manus_confirm or manus_wait that returned status=running starts a follower in the server), so no API key is read while that server is alive. Falls back to polling the Manus API, which reads the key, when no live follower is recorded. Prints { results: [{ task_id, status, task_dir }] } and exits 0 once every task (with --mode any: one task) has left running and none failed, otherwise 1. Meant for a background shell: start it, keep working, and call manus_get when it exits.`)
+    .action(async (taskIds, options) => exit(await runWait(taskIds, { mode: options.mode, timeoutSeconds: options.timeout })));
 
   program.command('clean')
     .description('Move finished task directories to the Trash')

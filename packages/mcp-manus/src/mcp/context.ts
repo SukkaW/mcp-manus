@@ -11,6 +11,7 @@ import { createLogger, pruneLogs } from '../records/logs';
 import type { Logger } from '../records/logs';
 import { BridgeError } from '../bridge/delegate';
 import type { BridgeContext } from '../bridge/delegate';
+import { followTask } from '../bridge/follow';
 
 export interface McpClientInfo {
   name?: string,
@@ -37,7 +38,7 @@ export function clientLabel(name: ClientName, rawName: string | undefined): stri
  * so starting the server never reads the API key (design D15.1). A failed load is retried on the
  * next call, so `mcp-manus setup` takes effect without restarting the client.
  */
-export function createContextFactory(env: NodeJS.ProcessEnv): ContextFactory {
+export function createContextFactory(env: NodeJS.ProcessEnv, options: { follow?: boolean } = {}): ContextFactory {
   let shared: Promise<SharedState> | undefined;
 
   const load = async (): Promise<SharedState> => {
@@ -68,7 +69,9 @@ export function createContextFactory(env: NodeJS.ProcessEnv): ContextFactory {
       env,
       clientName,
       clientVersion: clientInfo?.version ?? null,
-      clientLabel: clientLabel(clientName, clientInfo?.name)
+      clientLabel: clientLabel(clientName, clientInfo?.name),
+      // Only the long-lived server follows tasks; a CLI process would otherwise stay alive until the task ends.
+      ...(options.follow && { follow: followTask })
     };
   };
 }

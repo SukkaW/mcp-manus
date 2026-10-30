@@ -9,16 +9,16 @@ Manus is a separate agent harness, not one of your tools. It has its own large l
 
 ## Tools
 
-| Tool             | Use it to                                                                                                                     |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `manus_delegate` | Start a task and wait for its result.                                                                                         |
-| `manus_wait`     | Wait for up to 8 running tasks, `mode=any` or `all`.                                                                          |
-| `manus_get`      | Read the current status and result without waiting; `detail=full` adds the final message.                                     |
-| `manus_reply`    | Answer a question or send a follow-up to the same task.                                                                       |
-| `manus_confirm`  | Approve or reject an action Manus is waiting on.                                                                              |
-| `manus_stop`     | Stop a running task; `manus_reply` can continue it later.                                                                     |
-| `manus_delete`   | Remove a finished task from Manus once its result is recorded; the local record stays.                                        |
-| `manus_download` | Fetch artifacts of a finished task to this Mac.                                                                               |
+| Tool             | Use it to                                                                                                                                            |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `manus_delegate` | Start a task and wait for its result.                                                                                                                |
+| `manus_wait`     | Wait for up to 8 running tasks, `mode=any` or `all`.                                                                                                 |
+| `manus_get`      | Read the current status and result without waiting; `detail=full` adds the final message.                                                            |
+| `manus_reply`    | Answer a question or send a follow-up to the same task.                                                                                              |
+| `manus_confirm`  | Approve or reject an action Manus is waiting on.                                                                                                     |
+| `manus_stop`     | Stop a running task; `manus_reply` can continue it later.                                                                                            |
+| `manus_delete`   | Remove a finished task from Manus once its result is recorded; the local record stays.                                                               |
+| `manus_download` | Fetch artifacts of a finished task to this Mac.                                                                                                      |
 | `manus_help`     | `overview`, `delegation`, `questions`: this guide. `catalog`: connector IDs, skill IDs, profiles, the configured defaults and the mcp-manus version. |
 
 Every tool except `manus_wait` returns one result object: `status`, `task_id`, `task_url`, `task_dir`, `target`, `working_directory`, `agent_profile`, `effort`, `credits`, `summary`, `result`, `changed_files`, `artifacts`, `open_questions`, `pending`, `notes`, `next`. `next` says what to do with that status. `manus_wait` returns `{ results: [...] }` in input order.
@@ -97,6 +97,7 @@ Waiting:
 - Claude Code with MCP tasks: `manus_delegate`, `manus_reply` and `manus_confirm` return a task handle at once, the host polls, and the same result object arrives when the task settles. Keep working meanwhile.
 - Otherwise the call blocks for `wait_seconds` and returns `status=running` when the task is still going. Continue with `manus_wait` or `manus_get`.
 - Several tasks in parallel: call `manus_delegate` once per task with `wait_seconds=0`, then `manus_wait` with every `task_id` and `mode=any`, handle whichever settled, repeat.
+- Without blocking this session: call `manus_delegate` with `wait_seconds=0`, invoke `mcp-manus` CLI with `mcp-manus wait <task_id>... [--mode any|all] [--timeout N]` as a background shell command, and you can keep working, and call `manus_get` with that `task_id` when the shell exits. The server that started the task keeps syncing it while it runs, so the command reads no API key while that server is alive (once it is gone, `wait` says so on stderr and polls the API itself); it prints `{ results: [{ task_id, status, task_dir }] }` and exits 0 once the task has left `running`.
 
 ## Questions from Manus
 
