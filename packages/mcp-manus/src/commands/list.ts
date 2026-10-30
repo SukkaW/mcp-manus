@@ -36,11 +36,11 @@ export function filterTasks(tasks: readonly ListedTask[], filter: ListFilter): L
 const TITLE_WIDTH = 40;
 
 export function formatTaskRows(root: string, tasks: readonly ListedTask[]): string {
-  const rows = [['created', 'client', 'status', 'profile', 'title', 'task_id', 'directory']];
+  const rows = [['created', 'client', 'status', 'profile', 'credits', 'title', 'task_id', 'directory']];
   for (let i = 0, len = tasks.length; i < len; i++) {
     const { dir, record } = tasks[i];
     const title = record.title.length > TITLE_WIDTH ? `${record.title.slice(0, TITLE_WIDTH - 1)}…` : record.title;
-    rows.push([record.created_at.slice(0, 16), record.client.name, record.status, record.agent_profile.actual ?? record.agent_profile.requested, title, record.task_id ?? '-', path.relative(root, dir)]);
+    rows.push([record.created_at.slice(0, 16), record.client.name, record.status, record.agent_profile.actual ?? record.agent_profile.requested, record.credits === null ? '-' : String(record.credits), title, record.task_id ?? '-', path.relative(root, dir)]);
   }
   const widths = rows[0].map((_, column) => Math.max(...rows.map((row) => row[column].length)));
   return rows.map((row) => row.map((cell, column) => cell.padEnd(widths[column])).join('  ').trimEnd()).join('\n');

@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "Which draft title should the post use? A) Ship less, learn more. B) The case for smaller releases.",
   "result": null,
   "changed_files": [],

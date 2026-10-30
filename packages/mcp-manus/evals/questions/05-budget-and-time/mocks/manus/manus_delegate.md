@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "Covering all 40 vendors will take about 4 more hours and roughly 2,000 more credits. Continue, or stop with the 12 vendors done so far?",
   "result": null,
   "changed_files": [],

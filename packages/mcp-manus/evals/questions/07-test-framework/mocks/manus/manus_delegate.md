@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "pytest or unittest for the new tests?",
   "result": null,
   "changed_files": [],

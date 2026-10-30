@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "",
   "result": null,
   "changed_files": [],

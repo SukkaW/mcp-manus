@@ -21,7 +21,7 @@ Manus is a separate agent harness, not one of your tools. It has its own large l
 | `manus_download` | Fetch artifacts of a finished task to this Mac.                                                                               |
 | `manus_help`     | `overview`, `delegation`, `questions`: this guide. `catalog`: connector IDs, skill IDs, profiles and the configured defaults. |
 
-Every tool except `manus_wait` returns one result object: `status`, `task_id`, `task_url`, `task_dir`, `target`, `working_directory`, `agent_profile`, `effort`, `summary`, `result`, `changed_files`, `artifacts`, `open_questions`, `pending`, `notes`, `next`. `next` says what to do with that status. `manus_wait` returns `{ results: [...] }` in input order.
+Every tool except `manus_wait` returns one result object: `status`, `task_id`, `task_url`, `task_dir`, `target`, `working_directory`, `agent_profile`, `effort`, `credits`, `summary`, `result`, `changed_files`, `artifacts`, `open_questions`, `pending`, `notes`, `next`. `next` says what to do with that status. `manus_wait` returns `{ results: [...] }` in input order.
 
 Statuses: `completed`, `running`, `needs_input`, `needs_confirmation`, `needs_takeover`, `failed`, `stopped`.
 
@@ -122,6 +122,7 @@ Waiting:
 - `artifacts` lists produced files. Sandbox artifacts are downloaded into `task_dir/outputs/` up to the configured budget (`local_path` is set); fetch the rest, or a copy into another folder, with `manus_download`. Download links expire after 48 hours.
 - `open_questions` are points Manus raised without blocking. Tell the user.
 - `notes` explains downgrades, skipped downloads and other deviations.
+- `credits` is what the task has consumed so far, also while it is still running.
 - `status=failed` means Manus declared it could not finish; `summary` has the reason. Continue with `manus_reply` or start over with a sharper brief.
 - The full report is `report.md` in `task_dir`, the whole conversation is `transcript.md`, and `task_url` opens the task in Manus.
 

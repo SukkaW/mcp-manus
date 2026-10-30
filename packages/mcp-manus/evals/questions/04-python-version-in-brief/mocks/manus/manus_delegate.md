@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "Python 3.11 or 3.12 for the virtualenv?",
   "result": null,
   "changed_files": [],

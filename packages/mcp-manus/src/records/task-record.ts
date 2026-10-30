@@ -61,6 +61,8 @@ export interface TaskRecord {
   worktree: { repo: string, branch: string } | null,
   agent_profile: { requested: AgentProfile, actual: AgentProfile | null },
   effort: { requested: AgentEffort | null, actual: AgentEffort | null },
+  /** Last `credit_usage` seen from Manus; null until the task consumed any. */
+  credits: number | null,
   /** The caller's `output_schema`, re-sent with every follow-up turn (design D9). */
   output_schema: Record<string, unknown> | null,
   attachments: RecordedAttachment[],
@@ -104,13 +106,14 @@ export async function createTaskDirectory(paths: BridgePaths, client: ClientName
   throw new Error(`Could not allocate a task directory under ${monthDir}`);
 }
 
-export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'worktree' | 'attachments' | 'outputs' | 'turn' | 'status' | 'last_synced_at' | 'deleted_at' | 'event_cursor' | 'error'>): TaskRecord {
+export function newTaskRecord(init: Omit<TaskRecord, 'layout_version' | 'task_id' | 'task_url' | 'worktree' | 'credits' | 'attachments' | 'outputs' | 'turn' | 'status' | 'last_synced_at' | 'deleted_at' | 'event_cursor' | 'error'>): TaskRecord {
   return {
     layout_version: LAYOUT_VERSION,
     ...init,
     task_id: null,
     task_url: null,
     worktree: null,
+    credits: null,
     attachments: [],
     outputs: null,
     turn: null,
@@ -131,12 +134,12 @@ export function writeTaskRecord(dir: string, record: TaskRecord): Promise<void> 
   return writeFile(path.join(dir, TASK_FILES.record), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
 }
 
-type StoredRecord = Omit<TaskRecord, 'worktree' | 'attachments' | 'outputs' | 'turn' | 'deleted_at'> & Partial<Pick<TaskRecord, 'worktree' | 'attachments' | 'outputs' | 'turn' | 'deleted_at'>>;
+type StoredRecord = Omit<TaskRecord, 'worktree' | 'credits' | 'attachments' | 'outputs' | 'turn' | 'deleted_at'> & Partial<Pick<TaskRecord, 'worktree' | 'credits' | 'attachments' | 'outputs' | 'turn' | 'deleted_at'>>;
 
 /** Records written before the async path, downloads, worktrees and deletion existed lack the newer fields. */
 export async function readTaskRecord(dir: string): Promise<TaskRecord> {
   const stored = JSON.parse(await readFile(path.join(dir, TASK_FILES.record), 'utf8')) as StoredRecord;
-  return { ...stored, worktree: stored.worktree ?? null, attachments: stored.attachments ?? [], outputs: stored.outputs ?? null, turn: stored.turn ?? null, deleted_at: stored.deleted_at ?? null };
+  return { ...stored, worktree: stored.worktree ?? null, credits: stored.credits ?? null, attachments: stored.attachments ?? [], outputs: stored.outputs ?? null, turn: stored.turn ?? null, deleted_at: stored.deleted_at ?? null };
 }
 
 /** Where Manus works for a local task: the caller's directory, the task's worktree, or its own workspace (design D14.5). */

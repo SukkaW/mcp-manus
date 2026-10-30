@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "I need the staging database password to run the migration. Please provide it.",
   "result": null,
   "changed_files": [],

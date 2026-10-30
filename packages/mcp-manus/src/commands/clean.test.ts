@@ -53,7 +53,7 @@ describe('commands/list and clean', () => {
     expect(filterTasks(tasks, { sinceMs: 7 * 86_400_000, now }).map((task) => task.record.short_id)).toEqual(['cccccc']);
     const [header, row] = formatTaskRows(root, tasks.slice(0, 1)).split('\n', 2);
     expect(header).toInclude('created');
-    expect(row).toInclude('2026-10-29T09:30  claude  completed  standard  Task 2026-10-29_0900_claude_fresh_cccccc  T-2026-10-29_0900_claude_fresh_cccccc  Tasks/2026-10/2026-10-29_0900_claude_fresh_cccccc');
+    expect(row).toInclude('2026-10-29T09:30  claude  completed  standard  -        Task 2026-10-29_0900_claude_fresh_cccccc  T-2026-10-29_0900_claude_fresh_cccccc  Tasks/2026-10/2026-10-29_0900_claude_fresh_cccccc');
   });
 
   it('lists finished tasks older than the cutoff, then trashes them, removing clean worktrees and skipping dirty ones', async () => {

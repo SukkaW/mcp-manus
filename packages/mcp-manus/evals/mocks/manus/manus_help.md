@@ -34,6 +34,7 @@
     "target": "local",
     "agent_profile": "standard",
     "effort": null,
+    "credits": null,
     "interactive_mode": true,
     "isolation": "shared",
     "wait_seconds": 600,

@@ -13,6 +13,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "Done as instructed: {{input.message}}",
   "result": null,
   "changed_files": [],

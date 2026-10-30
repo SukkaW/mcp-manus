@@ -250,6 +250,12 @@
                     }
                   ]
                 },
+                "credits": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "summary": {
                   "type": "string"
                 },
@@ -388,6 +394,7 @@
                 "working_directory",
                 "agent_profile",
                 "effort",
+                "credits",
                 "summary",
                 "result",
                 "changed_files",
@@ -508,6 +515,12 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "credits": {
+            "type": [
+              "integer",
+              "null"
             ]
           },
           "summary": {
@@ -648,6 +661,7 @@
           "working_directory",
           "agent_profile",
           "effort",
+          "credits",
           "summary",
           "result",
           "changed_files",
@@ -870,6 +884,12 @@
               }
             ]
           },
+          "credits": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "summary": {
             "type": "string"
           },
@@ -1008,6 +1028,7 @@
           "working_directory",
           "agent_profile",
           "effort",
+          "credits",
           "summary",
           "result",
           "changed_files",
@@ -1179,6 +1200,12 @@
               }
             ]
           },
+          "credits": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "summary": {
             "type": "string"
           },
@@ -1317,6 +1344,7 @@
           "working_directory",
           "agent_profile",
           "effort",
+          "credits",
           "summary",
           "result",
           "changed_files",

@@ -64,6 +64,7 @@ describe('bridge/delegate', () => {
     expect(result.working_directory).toEqual(null);
     expect(result.agent_profile).toEqual('standard');
     expect(result.task_url).toEqual(`https://manus.im/app/${result.task_id}`);
+    expect(result.credits).toBeA(Number);
 
     const create = fake.requests.find((request) => request.pathname === '/v2/task.create')!;
     expect(create.body!.title).toEqual('[Claude] Say OK');
@@ -71,8 +72,9 @@ describe('bridge/delegate', () => {
     expect(create.body!.interactive_mode).toEqual(true);
     expect((create.body!.structured_output_schema as { required: string[] }).required).toInclude('outcome');
 
-    const record = JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.record), 'utf8')) as { task_id: string, status: string, client: { name: string } };
+    const record = JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.record), 'utf8')) as { task_id: string, status: string, credits: number | null, client: { name: string } };
     expect(record.task_id).toEqual(result.task_id);
+    expect(record.credits).toEqual(result.credits);
     expect(record.status).toEqual('completed');
     expect(record.client.name).toEqual('claude');
     expect((await readFile(path.join(result.task_dir, TASK_FILES.report), 'utf8')).startsWith('# Say OK')).toEqual(true);

@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "Should the CSV use commas or semicolons as the delimiter?",
   "result": null,
   "changed_files": [],

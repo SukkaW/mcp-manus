@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "Warm or cool color palette for the deck?",
   "result": null,
   "changed_files": [],

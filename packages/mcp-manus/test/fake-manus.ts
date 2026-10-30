@@ -240,6 +240,7 @@ export class FakeManus {
     const status = state.statusScript[Math.min(state.detailCalls, state.statusScript.length - 1)];
     state.detailCalls++;
     state.task.status = status;
+    state.task.credit_usage = state.detailCalls;
     if (status === 'stopped' && !state.finished) {
       state.finished = true;
       const finishEvents = [

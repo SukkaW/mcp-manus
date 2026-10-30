@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "The summary email is drafted for the 45 recipients on the list. Send it now?",
   "result": null,
   "changed_files": [],

@@ -258,6 +258,7 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
     working_directory: record.target === 'local' ? localWorkingDirectory(dir, record) : null,
     agent_profile: actual?.agent_profile ?? record.agent_profile.requested,
     effort: actual ? (actual.effort ?? null) : record.effort.requested,
+    credits: task.credit_usage ?? record.credits,
     summary,
     result: envelope?.result ?? null,
     changed_files: envelope?.changed_files ?? [],
@@ -313,6 +314,7 @@ export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: 
     record.status = built.result.status;
     record.agent_profile.actual = built.result.agent_profile;
     record.effort.actual = built.result.effort;
+    record.credits = built.result.credits;
     record.last_synced_at = localIsoString(new Date());
     record.event_cursor = events.at(-1)?.id ?? record.event_cursor;
     await writeTaskRecord(dir, record);

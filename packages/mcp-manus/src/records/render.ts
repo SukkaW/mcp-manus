@@ -15,6 +15,7 @@ export function renderReport(record: TaskRecord, result: BridgeResult, finalText
     `- Task: ${result.task_url ?? result.task_id}`,
     `- Target: ${result.target}${result.working_directory ? ` (${result.working_directory})` : ''}`,
     `- Profile: ${result.agent_profile ?? 'unknown'}${result.effort ? ` / ${result.effort}` : ''}`,
+    result.credits === null ? '' : `- Credits: ${result.credits}`,
     `- Client: ${record.client.name}${record.client.version ? ` ${record.client.version}` : ''}`,
     `- Created: ${record.created_at}\n`,
     `## Summary\n\n${result.summary}\n`,

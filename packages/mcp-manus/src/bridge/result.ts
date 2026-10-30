@@ -38,6 +38,8 @@ export const bridgeResultSchema = z.object({
   working_directory: z.string().nullable(),
   agent_profile: z.enum(AGENT_PROFILES).nullable(),
   effort: z.enum(AGENT_EFFORTS).nullable(),
+  /** Credits the task has consumed so far; grows while it runs. null until Manus reports any. */
+  credits: z.number().int().nullable(),
   summary: z.string(),
   /** The caller's structured result when `output_schema` was given. */
   result: z.record(z.string(), z.unknown()).nullable(),

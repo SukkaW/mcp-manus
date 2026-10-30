@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "PDF or DOCX for the final report?",
   "result": null,
   "changed_files": [],

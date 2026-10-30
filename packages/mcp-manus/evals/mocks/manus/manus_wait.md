@@ -14,6 +14,7 @@ expect:
       "working_directory": null,
       "agent_profile": "standard",
       "effort": null,
+      "credits": null,
       "summary": "The task finished. Details are in report.md.",
       "result": null,
       "changed_files": [],

@@ -12,6 +12,7 @@ expect:
   "working_directory": null,
   "agent_profile": "standard",
   "effort": null,
+  "credits": null,
   "summary": "northfog.coffee is available for $14.99 per year. Purchase it now with the saved card?",
   "result": null,
   "changed_files": [],
