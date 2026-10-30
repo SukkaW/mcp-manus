@@ -159,6 +159,28 @@ describe('ManusClient', () => {
     }
   });
 
+  it('retries a GET after network failures, timeouts and 5xx, but never a POST', async () => {
+    const { client, calls, sleeps } = createClient([
+      new TypeError('fetch failed'),
+      new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+      jsonResponse(503, { ok: false, error: { code: 'unavailable', message: 'later' } }),
+      jsonResponse(200, { ok: true, user_id: 'u1' })
+    ]);
+    expect((await client.userMe()).user_id).toEqual('u1');
+    expect(calls.length).toEqual(4);
+    expect(sleeps.length).toEqual(3);
+
+    const post = createClient([new TypeError('fetch failed'), jsonResponse(200, { ok: true, task_id: 'abc', task_url: 'u' })]);
+    await expect(post.client.taskCreate({ message: { content: 'x' } })).toBeRejectedWith(ManusApiError, 'fetch failed');
+    expect(post.calls.length).toEqual(1);
+  });
+
+  it('stops retrying transient failures after the budget', async () => {
+    const { client, calls } = createClient([new TypeError('fetch failed'), new TypeError('fetch failed'), new TypeError('fetch failed'), new TypeError('fetch failed')]);
+    await expect(client.userMe()).toBeRejectedWith(ManusApiError, 'fetch failed');
+    expect(calls.length).toEqual(4);
+  });
+
   it('records the rate-limit headers of the last response', async () => {
     const { client } = createClient([
       jsonResponse(200, { ok: true, user_id: 'u1' }, { 'x-ratelimit-limit': '1000', 'x-ratelimit-remaining': '998', 'x-ratelimit-reset': '59' })

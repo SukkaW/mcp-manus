@@ -5,7 +5,7 @@ import type { Task } from 'manus-api';
 import { fakeTimers } from '../../test/fake-manus';
 import { waitForTask } from './poll';
 
-function scriptedClient(statuses: Array<Task['status'] | 'not_found'>) {
+function scriptedClient(statuses: Array<Task['status'] | 'not_found' | 'network' | 'http_502'>) {
   let calls = 0;
   return {
     calls: () => calls,
@@ -13,12 +13,29 @@ function scriptedClient(statuses: Array<Task['status'] | 'not_found'>) {
       const status = statuses[Math.min(calls, statuses.length - 1)];
       calls++;
       if (status === 'not_found') return Promise.reject(new ManusApiError('task not found', { status: 404, code: 'not_found' }));
+      if (status === 'network') return Promise.reject(new ManusApiError('fetch failed', { status: 0, code: 'network' }));
+      if (status === 'http_502') return Promise.reject(new ManusApiError('bad gateway', { status: 502, code: 'http_502' }));
       return Promise.resolve({ task: { id: taskId, status } });
     }
   };
 }
 
 describe('bridge/poll', () => {
+  it('rides out network errors and 5xx for two minutes, then surfaces them', async () => {
+    const timers = fakeTimers();
+    const client = scriptedClient(['running', 'network', 'http_502', 'running', 'stopped']);
+    const outcome = await waitForTask({ client, taskId: 't', deadline: timers.now() + 600000, requireRunningFirst: false, ...timers });
+    expect(outcome.settled).toEqual(true);
+    expect(client.calls()).toEqual(5);
+
+    const down = fakeTimers();
+    const start = down.now();
+    const outage = scriptedClient(['running', 'network']);
+    await expect(waitForTask({ client: outage, taskId: 't', deadline: down.now() + 600000, requireRunningFirst: false, ...down })).toBeRejectedWith(ManusApiError, 'fetch failed');
+    expect(down.now() - start).toBeGreaterThanOrEqual(120000);
+    expect(down.now() - start).toBeLessThan(140000);
+  });
+
   it('returns as soon as a terminal status is seen when running was not required first', async () => {
     const timers = fakeTimers();
     const client = scriptedClient(['running', 'running', 'stopped']);

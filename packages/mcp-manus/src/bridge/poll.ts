@@ -10,6 +10,8 @@ const SLOW_INTERVAL_MS = 10000;
 export const STALE_TERMINAL_GRACE_MS = 90000;
 /** `not_found` right after `task.create` is transient (prior art). */
 export const NOT_FOUND_GRACE_MS = 30000;
+/** `task.detail` failing with a network error or 5xx keeps the wait going for this long before the error surfaces. */
+export const OUTAGE_GRACE_MS = 120000;
 const PROGRESS_EVERY_MS = 20000;
 
 export interface WaitForTaskOptions {
@@ -58,6 +60,7 @@ export async function waitForTask(options: WaitForTaskOptions): Promise<WaitOutc
   let seenRunning = !options.requireRunningFirst;
   let lastProgress = startedAt;
   let waitingSince: number | undefined;
+  let failingSince: number | undefined;
   let task: Task | undefined;
 
   for (;;) {
@@ -66,9 +69,15 @@ export async function waitForTask(options: WaitForTaskOptions): Promise<WaitOutc
     try {
       // eslint-disable-next-line no-await-in-loop -- polling loop
       task = (await options.client.taskDetail(options.taskId)).task;
+      failingSince = undefined;
     } catch (error) {
-      const transient = error instanceof ManusApiError && error.status === 404 && now() - startedAt < NOT_FOUND_GRACE_MS;
-      if (!transient) throw error;
+      if (!(error instanceof ManusApiError)) throw error;
+      const current = now();
+      const stillCreating = error.status === 404 && current - startedAt < NOT_FOUND_GRACE_MS;
+      const outage = error.status === 0 || error.status >= 500;
+      if (outage) failingSince ??= current;
+      const ridingOutOutage = outage && current - failingSince! < OUTAGE_GRACE_MS;
+      if (!stillCreating && !ridingOutOutage) throw error;
     }
 
     if (task) {

@@ -1,6 +1,7 @@
 import { newQueue } from '@henrygd/queue/rl';
 import type { Queue } from '@henrygd/queue/rl';
 import { extractErrorMessage } from 'foxts/extract-error-message';
+import { isNetworkError } from 'foxts/is-network-error';
 import { wait } from 'foxts/wait';
 import type {
   ConfirmActionRequest, ConfirmActionResponse,
@@ -80,7 +81,13 @@ interface RequestInit {
 }
 
 const MAX_RATE_LIMIT_RETRIES = 5;
+/** Network failures, timeouts and 5xx are retried for GET only: a POST that failed mid-flight may already have created the task or sent the message. */
+const MAX_TRANSIENT_RETRIES = 3;
 const MAX_BACKOFF_MS = 60000;
+
+function isTransientFailure(error: unknown): boolean {
+  return isNetworkError(error) || (error instanceof DOMException && error.name === 'TimeoutError');
+}
 const TRAILING_SLASHES = /\/+$/;
 
 function backoffMs(attempt: number, retryAfterHeader: string | null): number {
@@ -231,6 +238,7 @@ export class ManusClient {
 
     let retriedAuth = false;
     let rateLimitRetries = 0;
+    let transientRetries = 0;
 
     for (;;) {
       // eslint-disable-next-line no-await-in-loop -- sequential retry loop
@@ -254,6 +262,12 @@ export class ManusClient {
         // eslint-disable-next-line no-await-in-loop -- sequential retry loop
         ({ res, text } = await (init.poll && this.options.pollQueue ? this.options.pollQueue.add(send) : send()));
       } catch (error) {
+        if (method === 'GET' && transientRetries < MAX_TRANSIENT_RETRIES && isTransientFailure(error)) {
+          transientRetries++;
+          // eslint-disable-next-line no-await-in-loop -- sequential retry loop
+          await this.sleep(backoffMs(transientRetries, null));
+          continue;
+        }
         throw new ManusApiError(extractErrorMessage(error) ?? 'request failed', { status: 0, code: 'network', cause: error });
       }
 
@@ -285,6 +299,13 @@ export class ManusClient {
         rateLimitRetries++;
         // eslint-disable-next-line no-await-in-loop -- sequential retry loop
         await this.sleep(backoffMs(rateLimitRetries, res.headers.get('retry-after')));
+        continue;
+      }
+
+      if (method === 'GET' && transientRetries < MAX_TRANSIENT_RETRIES && res.status >= 500) {
+        transientRetries++;
+        // eslint-disable-next-line no-await-in-loop -- sequential retry loop
+        await this.sleep(backoffMs(transientRetries, res.headers.get('retry-after')));
         continue;
       }
 
