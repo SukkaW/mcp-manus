@@ -27,7 +27,7 @@ The command is `packages/mcp-manus/dist/bin.js`. Put a small wrapper named `mcp-
 
 1. `mcp-manus setup`: choose where the key is stored, confirm the Manus Desktop device, pick the default target and agent profile. It also creates the Manus Project that delegated tasks run in.
 2. `mcp-manus doctor`: checks the configuration, the key, API access, the device and the Project.
-3. `mcp-manus install`: registers the server as `manus` in Claude Code and Codex and installs the `manus-delegate` skill for both. Restart your sessions afterwards.
+3. `mcp-manus install`: registers the server as `manus` in Claude Code and Codex and installs the `manus-delegate` skill for both. Restart your sessions afterwards. When `mcp-manus` was installed globally with npm or pnpm, the hosts run its command shim, so later upgrades need no re-run; run it again when the skill changed.
 
 ## What the agent can do
 

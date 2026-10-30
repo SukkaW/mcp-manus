@@ -15,13 +15,14 @@ export const MCP_SERVER_KEY = 'manus';
 export const CODEX_TOOL_TIMEOUT_SEC = 900;
 const CLI_TIMEOUT_MS = 60000;
 const TOOL_TIMEOUT_LINE = /^\s*tool_timeout_sec\s*=/;
+const SHIM_TARGET = /^# cmd-shim-target=(.+)$/m;
 
 export interface InstallDeps {
   env: NodeJS.ProcessEnv,
   execFile: ExecFile,
   homedir: string,
-  /** Absolute path of the built `dist/bin.js`, registered as `node <binPath> mcp`. */
-  binPath: string,
+  /** What the hosts run, from `serverCommand`. */
+  command: readonly string[],
   skillSource: string
 }
 
@@ -52,6 +53,34 @@ function flagPairs(flag: string, values: readonly string[]): string[] {
   const args: string[] = [];
   for (let i = 0, len = values.length; i < len; i++) args.push(flag, values[i]);
   return args;
+}
+
+async function pointsTo(candidate: string, binPath: string): Promise<boolean> {
+  try {
+    const real = await realpath(candidate);
+    if (real === binPath) return true;
+    const target = SHIM_TARGET.exec(await readFile(real, 'utf8'))?.[1];
+    return target !== undefined && (await realpath(target)) === binPath;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The hosts run the package manager's global shim when the CLI was started through one, so an upgrade
+ * is picked up by the next session without another `install`: npm links `<prefix>/bin/mcp-manus` to the
+ * installed file, pnpm writes a shell script that names its target in a `# cmd-shim-target=` comment.
+ * A source checkout has no shim and gets `node <real dist/bin.js> mcp`, which is tied to that build.
+ */
+export async function serverCommand(binPath: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+  const dirs = (env.PATH ?? '').split(path.delimiter);
+  for (let i = 0, len = dirs.length; i < len; i++) {
+    if (!dirs[i]) continue;
+    const candidate = path.join(dirs[i], 'mcp-manus');
+    // eslint-disable-next-line no-await-in-loop -- PATH order decides which shim wins
+    if (await pointsTo(candidate, binPath)) return [candidate, 'mcp'];
+  }
+  return ['node', binPath, 'mcp'];
 }
 
 /** `claude mcp add` refuses an existing name, so an earlier registration is removed first. */
@@ -117,21 +146,20 @@ async function copySkill(deps: InstallDeps): Promise<InstallStep> {
 export async function install(deps: InstallDeps): Promise<InstallStep[]> {
   // An unset variable means the hosts use the default root anyway (design 6.3).
   const envPairs = deps.env.MANUS_MCP_ROOT ? [`MANUS_MCP_ROOT=${resolvePaths(deps.env).root}`] : [];
-  const command = ['node', deps.binPath, 'mcp'];
   return [
-    await registerClaude(deps, command, envPairs),
-    await registerCodex(deps, command, envPairs),
+    await registerClaude(deps, deps.command, envPairs),
+    await registerCodex(deps, deps.command, envPairs),
     await copySkill(deps)
   ];
 }
 
-/** `mcp-manus install` (design D1, §4.1): registers the server in both hosts and installs the skill. Re-run after moving or rebuilding this checkout. */
+/** `mcp-manus install` (design D1, §4.1): registers the server in both hosts and installs the skill. Re-run when the skill changed, or after moving or rebuilding a source checkout. */
 export async function runInstall(env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const deps: InstallDeps = {
     env,
     execFile: defaultExecFile,
     homedir: homedir(),
-    binPath: await realpath(process.argv[1]),
+    command: await serverCommand(await realpath(process.argv[1]), env),
     skillSource: skillDir()
   };
   const steps = await install(deps);
@@ -139,7 +167,7 @@ export async function runInstall(env: NodeJS.ProcessEnv = process.env): Promise<
   for (let i = 0, len = steps.length; i < len; i++) {
     console.log(`${steps[i].level.toUpperCase().padEnd(4)}  ${steps[i].name.padEnd(width)}  ${steps[i].detail}`);
   }
-  console.log(`\nServer command: node ${deps.binPath} mcp`);
+  console.log(`\nServer command: ${deps.command.join(' ')}`);
   console.log('Restart your Claude Code and Codex sessions to pick this up.');
   console.log(`\nOptional snippet for a project's CLAUDE.md or AGENTS.md (fill in the brackets):\n\n${PROJECT_SNIPPET}`);
   return steps.some((step) => step.level === 'fail') ? 1 : 0;

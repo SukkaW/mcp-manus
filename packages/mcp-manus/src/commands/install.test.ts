@@ -1,11 +1,11 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
 import type { ExecFile, ExecFileError } from '../credentials/exec';
 import { packageRoot, skillDir } from '../guidance';
-import { CODEX_TOOL_TIMEOUT_SEC, ensureCodexTimeout, install } from './install';
+import { CODEX_TOOL_TIMEOUT_SEC, ensureCodexTimeout, install, serverCommand } from './install';
 import type { InstallDeps } from './install';
 
 const CODEX_TABLE = '[mcp_servers.manus]\ncommand = "node"\nargs = ["/abs/dist/bin.js", "mcp"]\n';
@@ -19,7 +19,7 @@ function deps(homedir: string, execFile: ExecFile, env: NodeJS.ProcessEnv = {}):
     env,
     execFile,
     homedir,
-    binPath: '/abs/dist/bin.js',
+    command: ['node', '/abs/dist/bin.js', 'mcp'],
     skillSource: skillDir(packageRoot())
   };
 }
@@ -99,6 +99,25 @@ describe('commands/install', () => {
     expect(steps.map((step) => step.level)).toEqual(['skip', 'fail', 'ok']);
     expect(steps[0].detail).toInclude('claude mcp add --scope user manus -- node /abs/dist/bin.js mcp');
     expect(steps[1].detail).toEqual('invalid config');
+  });
+
+  it('registers the global shim that runs this binary, whether a symlink or a pnpm script, else node with the real file', async () => {
+    const dir = path.join(root, 'shims');
+    await mkdir(path.join(dir, 'npm-bin'), { recursive: true });
+    await mkdir(path.join(dir, 'pnpm-bin'));
+    await mkdir(path.join(dir, 'other-bin'));
+    const bin = path.join(dir, 'dist', 'bin.js');
+    await mkdir(path.dirname(bin));
+    await writeFile(bin, '');
+    const real = await realpath(bin);
+    await symlink(bin, path.join(dir, 'npm-bin', 'mcp-manus'));
+    await writeFile(path.join(dir, 'pnpm-bin', 'mcp-manus'), `#!/bin/sh\nexec node "$basedir/../dist/./bin.js" "$@"\n# cmd-shim-target=${path.join(dir, 'dist', '.', 'bin.js')}\n`);
+    await writeFile(path.join(dir, 'other-bin', 'mcp-manus'), '#!/bin/sh\nexec node /elsewhere/bin.js "$@"\n');
+
+    expect(await serverCommand(real, { PATH: [path.join(dir, 'other-bin'), path.join(dir, 'npm-bin')].join(path.delimiter) })).toEqual([path.join(dir, 'npm-bin', 'mcp-manus'), 'mcp']);
+    expect(await serverCommand(real, { PATH: [path.join(dir, 'missing'), '', path.join(dir, 'pnpm-bin')].join(path.delimiter) })).toEqual([path.join(dir, 'pnpm-bin', 'mcp-manus'), 'mcp']);
+    expect(await serverCommand(real, { PATH: path.join(dir, 'other-bin') })).toEqual(['node', real, 'mcp']);
+    expect(await serverCommand(real, {})).toEqual(['node', real, 'mcp']);
   });
 
   it('reports a Codex config without the server table', async () => {
