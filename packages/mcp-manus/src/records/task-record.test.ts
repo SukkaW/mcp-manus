@@ -11,7 +11,7 @@ import { resolvePaths } from '../config/paths';
 import type { BridgePaths } from '../config/paths';
 import { locksDir, TASK_FILES } from './layout';
 import {
-  appendIndex, createTaskDirectory, findTaskDir, mergeNewEvents, newTaskRecord, readRawEvents, readTaskRecord, withTaskLock, writeTaskRecord
+  appendIndex, createTaskDirectory, findTaskDir, mergeNewEvents, newTaskRecord, processAlive, readRawEvents, readTaskRecord, withTaskLock, writeTaskRecord
 } from './task-record';
 import type { TaskRecord } from './task-record';
 
@@ -111,5 +111,13 @@ describe('records/task-record', () => {
     await mkdir(orphaned, { recursive: true });
     await writeFile(path.join(orphaned, 'pid'), String(child.pid));
     expect(await withTaskLock(paths, 'lock03', () => Promise.resolve('ran'))).toEqual('ran');
+  });
+
+  it('counts a process it may not signal as alive', async () => {
+    // pid 1 belongs to root, so `kill -0` from a normal user fails with EPERM.
+    expect(processAlive(1)).toEqual(true);
+    const child = spawn('true');
+    await once(child, 'exit');
+    expect(processAlive(child.pid!)).toEqual(false);
   });
 });

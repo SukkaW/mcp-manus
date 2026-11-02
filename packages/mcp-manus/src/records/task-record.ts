@@ -323,12 +323,20 @@ const LOCK_STALE_MS = 60000;
 const LOCK_WAIT_MS = 15000;
 const LOCK_POLL_MS = 250;
 
-/** `kill -0` only probes; false once the pid has exited. */
+/** `kill -0` only probes; false once the pid has exited. EPERM means the process exists but may not be signalled (another user, or a sandbox). */
 export function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
+  } catch (error) {
+    if (
+      typeof error === 'object'
+      && error != null
+      && 'code' in error
+      && typeof error.code === 'string'
+    ) {
+      return error.code === 'EPERM';
+    }
     return false;
   }
 }
