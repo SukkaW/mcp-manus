@@ -47,7 +47,7 @@ export function followTask(ctx: BridgeContext, loaded: LoadedTask): void {
       // Other calls may have synced the record meanwhile; sync the copy on disk, not the one loaded at the start.
       const fresh = await loadTask(ctx, taskId);
       fresh.record.follower = null;
-      await syncTask(ctx, fresh, { task: outcome.task, fetchEvents: outcome.settled });
+      await syncTask(ctx, fresh, { task: outcome.task, fetchEvents: outcome.settled, settled: outcome.settled });
       ctx.log?.info(`follower ${taskId} ended with ${fresh.record.status}`);
     } catch (error) {
       ctx.log?.error(`follower ${taskId} failed: ${describeError(error)}`);

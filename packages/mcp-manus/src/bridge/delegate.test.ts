@@ -321,4 +321,15 @@ describe('bridge/delegate', () => {
     expect(result.status).toEqual('running');
     expect(result.pending).toEqual(null);
   });
+
+  it('reports a zero-wait reply as running while task.detail still shows the previous stop', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    expect(first.status).toEqual('completed');
+
+    const reply = await replyToTask(ctx, { task_id: first.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+    expect(reply.status).toEqual('running');
+    expect((await getTask(ctx, first.task_id, 'summary')).status).toEqual('running');
+  });
 });

@@ -29,7 +29,7 @@ import type { DownloadRequest } from './downloads';
 import { buildEnvelopeSchema, MAX_RESULT_SCHEMA_DEPTH, parseEnvelope, schemaDepth } from './envelope';
 import type { Envelope } from './envelope';
 import type { ConfirmInput, DelegateInput, DownloadInput, ReplyInput } from './params';
-import { isActive, waitForTask } from './poll';
+import { isActive, trustsTerminal, waitForTask } from './poll';
 import type { WaitForTaskOptions } from './poll';
 import { capResult, nextHint } from './result';
 import type { BridgeResult, Pending } from './result';
@@ -224,7 +224,12 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
     notes.push('Structured output did not match the bridge schema; summary falls back to the final message.');
   }
 
-  const status = deriveStatus(task, events, envelope, clock(ctx) - Date.parse(currentTurn(record).started_at));
+  const turn = currentTurn(record);
+  const turnElapsedMs = clock(ctx) - Date.parse(turn.started_at);
+  // Right after sendMessage `task.detail` still shows the previous turn's stopped (P0 T11); a sync without the wait loop sees it too.
+  const status = turn.n > 1 && task.status === 'stopped' && !trustsTerminal(task, turn.seen_running, turnElapsedMs)
+    ? 'running'
+    : deriveStatus(task, events, envelope, turnElapsedMs);
   const actual = parseAgentProfile(task.agent_profile);
   if (actual && actual.agent_profile !== record.agent_profile.requested) {
     notes.push(`Manus ran with the ${actual.agent_profile} profile instead of the requested ${record.agent_profile.requested}.`);
@@ -278,6 +283,8 @@ interface SyncOptions {
   task?: Task,
   /** Pull `task.listMessages`; otherwise reuse the events on disk. */
   fetchEvents: boolean,
+  /** The wait loop accepted `task` as the turn's real state. */
+  settled?: boolean,
   full?: boolean,
   extraNotes?: string[],
   /** `manus_download`: fetch these artifacts instead of the automatic set. */
@@ -292,6 +299,7 @@ export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: 
 
   return withTaskLock(ctx.paths, record.short_id, async () => {
     const task = options.task ?? (await ctx.client.taskDetail(taskId)).task;
+    if (task.status === 'running' || options.settled === true) currentTurn(record).seen_running = true;
     const events = options.fetchEvents || !isActive(task)
       ? await mergeNewEvents(dir, await fetchAllEvents(ctx.client, taskId))
       : await readRawEvents(dir);
@@ -336,6 +344,7 @@ interface WaitAndSyncOptions extends WaitControls {
 async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: WaitAndSyncOptions): Promise<BridgeResult> {
   const taskId = loaded.record.task_id!;
   let task: Task | undefined;
+  let settled = false;
   if (options.waitSeconds > 0) {
     const outcome = await waitForTask({
       ...ctx.timers,
@@ -350,8 +359,9 @@ async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: Wait
         : undefined
     });
     task = outcome.task;
+    settled = outcome.settled;
   }
-  const result = await syncTask(ctx, loaded, { task, fetchEvents: false });
+  const result = await syncTask(ctx, loaded, { task, fetchEvents: false, settled });
   if (result.status === 'running') ctx.follow?.(ctx, loaded);
   return result;
 }
