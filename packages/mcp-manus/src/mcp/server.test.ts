@@ -5,7 +5,7 @@ import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { ManusClient } from 'manus-api';
-import { FakeManus, fakeTimers } from '../../test/fake-manus';
+import { DEFAULT_ENVELOPE, FakeManus, fakeTimers } from '../../test/fake-manus';
 import type { BridgeContext } from '../bridge/delegate';
 import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
@@ -14,6 +14,8 @@ import { clientLabel } from './context';
 import type { McpClientInfo } from './context';
 import { normalizeClientName } from '../records/layout';
 import { createServer } from './server';
+
+const DIGEST_KEYS = ['artifact_count', 'changed_file_count', 'notes', 'pending', 'result_counts', 'result_path', 'status', 'summary', 'task_id', 'task_url', 'title'];
 
 describe('mcp/server', () => {
   let root: string;
@@ -57,13 +59,14 @@ describe('mcp/server', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  it('lists the nine tools; the async-capable ones carry no output schema', async () => {
+  it('lists the nine tools; the async-capable ones and manus_get carry no output schema', async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(['manus_confirm', 'manus_delegate', 'manus_delete', 'manus_download', 'manus_get', 'manus_help', 'manus_reply', 'manus_stop', 'manus_wait']);
     const delegate = tools.find((tool) => tool.name === 'manus_delegate')!;
     expect(Object.keys((delegate.inputSchema as { properties: Record<string, unknown> }).properties)).toInclude('prompt');
     expect(delegate.outputSchema).toEqual(undefined);
-    expect(tools.find((tool) => tool.name === 'manus_get')!.outputSchema).not.toEqual(undefined);
+    expect(tools.find((tool) => tool.name === 'manus_get')!.outputSchema).toEqual(undefined);
+    expect(tools.find((tool) => tool.name === 'manus_wait')!.outputSchema).not.toEqual(undefined);
   });
 
   it('returns the catalog', async () => {
@@ -91,8 +94,11 @@ describe('mcp/server', () => {
   it('delegates a task and identifies the client in the title', async () => {
     const result = await client.callTool({ name: 'manus_delegate', arguments: { prompt: 'Say OK', target: 'sandbox', wait_seconds: 0 } });
     expect(result.isError).not.toEqual(true);
-    const value = result.structuredContent as { status: string, task_id: string, next: string };
+    const value = result.structuredContent as { status: string, task_id: string, title: string, result_path: string | null };
     expect(value.status).toEqual('running');
+    expect(Object.keys(value).sort()).toEqual(DIGEST_KEYS);
+    expect(value.title).toEqual('Say OK');
+    expect(value.result_path).toEqual(null);
     expect(value.task_id.startsWith('task')).toEqual(true);
     expect(seenClientInfo?.name).toEqual('claude-code');
     const create = fake.requests.find((request) => request.pathname === '/v2/task.create')!;
@@ -100,19 +106,45 @@ describe('mcp/server', () => {
     expect((result.content as Array<{ type: string, text: string }>)[0].text).toInclude('"status": "running"');
 
     const got = await client.callTool({ name: 'manus_get', arguments: { task_id: value.task_id } });
-    expect((got.structuredContent as { status: string }).status).toEqual('completed');
+    const digest = got.structuredContent as { status: string, result_path: string };
+    expect(digest.status).toEqual('completed');
+    expect(Object.keys(digest).sort()).toEqual(DIGEST_KEYS);
+    const taskDir = path.dirname(digest.result_path);
+    expect((JSON.parse(await readFile(digest.result_path, 'utf8')) as { task_dir: string }).task_dir).toEqual(taskDir);
+    const inline = await client.callTool({ name: 'manus_get', arguments: { task_id: value.task_id, detail: 'summary' } });
+    expect((inline.structuredContent as { task_dir: string }).task_dir).toEqual(taskDir);
     // The run log names the tool, outcome and task, never the prompt (design D12).
     expect(logLines.some((line) => line.startsWith(`INFO manus_delegate ok running ${value.task_id} in `))).toEqual(true);
     expect(logLines.some((line) => line.startsWith(`INFO manus_get ok completed ${value.task_id} in `))).toEqual(true);
     expect(logLines.join('\n')).not.toInclude('Say OK');
 
     const deleted = await client.callTool({ name: 'manus_delete', arguments: { task_id: value.task_id } });
-    expect(deleted.structuredContent).toEqual({ task_id: value.task_id, deleted: true, already_gone: false, task_dir: (got.structuredContent as { task_dir: string }).task_dir });
+    expect(deleted.structuredContent).toEqual({ task_id: value.task_id, deleted: true, already_gone: false, task_dir: taskDir });
     const again = await client.callTool({ name: 'manus_delete', arguments: { task_id: value.task_id } });
     expect((again.structuredContent as { already_gone: boolean }).already_gone).toEqual(true);
-    const record = JSON.parse(await readFile(path.join((got.structuredContent as { task_dir: string }).task_dir, 'task.json'), 'utf8')) as { deleted_at: string | null, status: string };
+    const record = JSON.parse(await readFile(path.join(taskDir, 'task.json'), 'utf8')) as { deleted_at: string | null, status: string };
     expect(typeof record.deleted_at).toEqual('string');
     expect(record.status).toEqual('completed');
+  });
+
+  it('returns digests from manus_wait with the settled task_ids, and from manus_reply', async () => {
+    fake.nextScript = ['running', 'running', 'running', 'running', 'running', 'running'];
+    const slow = (await client.callTool({ name: 'manus_delegate', arguments: { prompt: 'slow', target: 'sandbox', wait_seconds: 0 } })).structuredContent as { task_id: string };
+    fake.nextScript = ['running', 'stopped'];
+    const quick = (await client.callTool({ name: 'manus_delegate', arguments: { prompt: 'quick', target: 'sandbox', wait_seconds: 0 } })).structuredContent as { task_id: string };
+
+    const waited = await client.callTool({ name: 'manus_wait', arguments: { task_ids: [slow.task_id, quick.task_id], mode: 'any', wait_seconds: 600 } });
+    expect(waited.isError).not.toEqual(true);
+    const list = waited.structuredContent as { settled: string[], results: Array<{ task_id: string, status: string }> };
+    expect(list.settled).toEqual([quick.task_id]);
+    expect(list.results.map((digest) => [digest.task_id, digest.status])).toEqual([[slow.task_id, 'running'], [quick.task_id, 'completed']]);
+    expect(Object.keys(list.results[1]).sort()).toEqual(DIGEST_KEYS);
+
+    fake.finishWith(quick.task_id, { ...DEFAULT_ENVELOPE, summary: 'Second round.' });
+    const replied = await client.callTool({ name: 'manus_reply', arguments: { task_id: quick.task_id, message: 'Again', wait_seconds: 600 } });
+    const digest = replied.structuredContent as { status: string, summary: string };
+    expect(Object.keys(digest).sort()).toEqual(DIGEST_KEYS);
+    expect([digest.status, digest.summary]).toEqual(['completed', 'Second round.']);
   });
 
   it('turns bridge and schema errors into isError results', async () => {

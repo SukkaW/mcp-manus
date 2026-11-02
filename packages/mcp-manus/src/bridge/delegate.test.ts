@@ -10,7 +10,7 @@ import { ManusClient } from 'manus-api';
 import { DEFAULT_ENVELOPE, FakeManus, fakeTimers } from '../../test/fake-manus';
 import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
-import { BridgeError, createDelegation, downloadTask, getTask, replyToTask, SKIP_ACTION_MESSAGE, stopTask, confirmTask, waitForTasks } from './delegate';
+import { BridgeError, createDelegation, digestTask, digestTasks, downloadTask, getTask, replyToTask, SKIP_ACTION_MESSAGE, stopTask, confirmTask, waitForTasks } from './delegate';
 import type { BridgeContext } from './delegate';
 import { TASK_FILES } from '../records/layout';
 
@@ -79,7 +79,7 @@ describe('bridge/delegate', () => {
     expect(record.client.name).toEqual('claude');
     expect((await readFile(path.join(result.task_dir, TASK_FILES.report), 'utf8')).startsWith('# Say OK')).toEqual(true);
     expect((await stat(path.join(result.task_dir, TASK_FILES.transcript))).isFile()).toEqual(true);
-    expect(JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.result), 'utf8'))).toEqual(DEFAULT_ENVELOPE);
+    expect(JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.result), 'utf8'))).toEqual({ ...result, summary: 'Finished.\n\n---\n\nDone.' });
   });
 
   it('runs local tasks on the configured device inside a per-task workspace', async () => {
@@ -203,6 +203,61 @@ describe('bridge/delegate', () => {
     expect(fake.state(first.task_id).detailCalls).toBeGreaterThanOrEqual(3);
   });
 
+  it('digests each round and overwrites result.json with the latest one', async () => {
+    const fake = new FakeManus();
+    const question = `Which of these ${'very long '.repeat(80)}formats?`;
+    fake.nextFinish = {
+      envelope: { outcome: 'needs_input', summary: 's'.repeat(800), question: { text: question, options: ['PDF', 'DOCX'], requires_human: true }, changed_files: [], open_questions: [] },
+      text: 'Which format?'
+    };
+    const ctx = createContext(root, fake);
+    const outputSchema = {
+      type: 'object',
+      properties: {
+        findings: { type: 'array', items: { type: 'object', properties: { severity: { type: 'string', enum: ['high', 'low'] }, text: { type: 'string' } }, required: ['severity', 'text'], additionalProperties: false } },
+        unverified: { type: 'array', items: { type: 'string' } },
+        verdict: { type: 'string' }
+      },
+      required: ['findings', 'unverified', 'verdict'],
+      additionalProperties: false
+    };
+    const first = await createDelegation(ctx, { prompt: 'Review', title: 'Review it', target: 'sandbox', output_schema: outputSchema }, { waitSeconds: 600 });
+    const resultPath = path.join(first.task_dir, TASK_FILES.result);
+
+    const asked = await digestTask(first);
+    expect(asked.status).toEqual('needs_input');
+    expect(asked.pending!.text).toEqual(question);
+    expect(asked.pending!.options).toEqual(['PDF', 'DOCX']);
+    expect(asked.summary).toEqual(`${'s'.repeat(500)}…[truncated; full text in result_path]`);
+    expect(asked.result_counts).toEqual(null);
+    expect(asked.result_path).toEqual(resultPath);
+    expect((JSON.parse(await readFile(resultPath, 'utf8')) as { status: string }).status).toEqual('needs_input');
+
+    fake.finishWith(first.task_id, {
+      ...DEFAULT_ENVELOPE,
+      changed_files: ['a.ts', 'b.ts'],
+      result: { findings: [{ severity: 'high', text: '1' }, { severity: 'low', text: '2' }, { severity: 'high', text: '3' }], unverified: ['x'], verdict: 'fix' }
+    });
+    const second = await replyToTask(ctx, { task_id: first.task_id, message: 'PDF' }, { waitSeconds: 600 });
+    expect(await digestTask(second)).toEqual({
+      task_id: first.task_id,
+      title: 'Review it',
+      status: 'completed',
+      task_url: first.task_url,
+      summary: 'Finished.',
+      pending: null,
+      result_counts: { findings: { count: 3, by: { severity: { high: 2, low: 1 } } }, unverified: { count: 1 } },
+      changed_file_count: 2,
+      artifact_count: 0,
+      notes: [],
+      result_path: resultPath
+    });
+    const stored = JSON.parse(await readFile(resultPath, 'utf8')) as { status: string, result: unknown, changed_files: string[] };
+    expect(stored.status).toEqual('completed');
+    expect(stored.changed_files).toEqual(['a.ts', 'b.ts']);
+    expect(stored.result).toEqual(second.result);
+  });
+
   it('stops a running task and reports it as stopped', async () => {
     const fake = new FakeManus();
     fake.nextScript = ['running', 'running', 'running', 'running'];
@@ -241,6 +296,12 @@ describe('bridge/delegate', () => {
     const results = await waitForTasks(ctx, [slow.task_id, quick.task_id], 'any', { waitSeconds: 600 });
     expect(results.map((result) => result.status)).toEqual(['running', 'completed']);
     expect(results[1].task_id).toEqual(quick.task_id);
+    const digests = await digestTasks(results);
+    expect(digests.settled).toEqual([quick.task_id]);
+    expect(digests.results.map((digest) => [digest.task_id, digest.status, digest.result_path])).toEqual([
+      [slow.task_id, 'running', null],
+      [quick.task_id, 'completed', path.join(quick.task_dir, TASK_FILES.result)]
+    ]);
   });
 
   it('reads a task back and fails clearly for unknown ids', async () => {

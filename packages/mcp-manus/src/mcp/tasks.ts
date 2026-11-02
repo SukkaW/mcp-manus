@@ -3,7 +3,7 @@ import type { CallToolResult, McpServer, ServerContext } from '@modelcontextprot
 import { ManusApiError } from 'manus-api';
 import type { Task } from 'manus-api';
 import { z } from 'zod';
-import { BridgeError, loadTask, syncTask, waitingConfirmed } from '../bridge/delegate';
+import { BridgeError, digestTask, loadTask, syncTask, waitingConfirmed } from '../bridge/delegate';
 import type { BridgeContext, LoadedTask } from '../bridge/delegate';
 import { isActive, NOT_FOUND_GRACE_MS, STALE_TERMINAL_GRACE_MS, trustsTerminal } from '../bridge/poll';
 import type { BridgeResult } from '../bridge/result';
@@ -163,7 +163,7 @@ export async function getTaskState(ctx: BridgeContext, handle: string): Promise<
     if (error instanceof BridgeError) return failed(error.message);
     throw transient(error);
   }
-  return { resultType: 'complete', ...mcpTask(handle, turn, 'completed', nowIso, elapsed), result: toolResultOf(result) };
+  return { resultType: 'complete', ...mcpTask(handle, turn, 'completed', nowIso, elapsed), result: toolResultOf(await digestTask(result)) };
 }
 
 /** Stops the Manus task when it is still working, and marks the turn so later `tasks/get` calls report `cancelled`. */

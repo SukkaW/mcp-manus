@@ -1,13 +1,15 @@
 /* eslint-disable no-console -- captures the command's output */
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
+import type { BridgeResult } from '../bridge/result';
 import { resolvePaths } from '../config/paths';
+import { TASK_FILES } from '../records/layout';
 import { createTaskDirectory, newTaskRecord, readTaskRecord, writeTaskRecord } from '../records/task-record';
 import type { TaskRecord } from '../records/task-record';
 import { followerAlive, runWait } from './wait';
@@ -62,6 +64,12 @@ describe('commands/wait', () => {
     const sleep = async (): Promise<void> => {
       polls++;
       if (polls === 2) {
+        // The follower writes result.json before it marks the record settled.
+        const result: BridgeResult = {
+          status: 'completed', task_id: 'task-watch-0000000000', task_url: null, task_dir: dir, target: 'sandbox', working_directory: null, agent_profile: 'standard', effort: null, credits: 3,
+          summary: 'All done.', result: null, changed_files: ['a.ts'], artifacts: [], open_questions: [], pending: null, notes: [], next: ''
+        };
+        await writeFile(path.join(dir, TASK_FILES.result), JSON.stringify(result));
         const record = await readTaskRecord(dir);
         record.status = 'completed';
         await writeTaskRecord(dir, record);
@@ -71,8 +79,22 @@ describe('commands/wait', () => {
     const code = await runWait(['task-watch-0000000000'], { mode: 'all', timeoutSeconds: undefined }, env, Date.now, sleep);
     expect(code).toEqual(0);
     expect(polls).toEqual(2);
-    const printed = JSON.parse(output.join('\n')) as { results: Array<{ task_id: string, status: string, task_dir: string }> };
-    expect(printed.results).toEqual([{ task_id: 'task-watch-0000000000', status: 'completed', task_dir: dir }]);
+    expect(JSON.parse(output.join('\n'))).toEqual({
+      settled: ['task-watch-0000000000'],
+      results: [{
+        task_id: 'task-watch-0000000000',
+        title: 'task-watch-0000000000',
+        status: 'completed',
+        task_url: null,
+        summary: 'All done.',
+        pending: null,
+        result_counts: null,
+        changed_file_count: 1,
+        artifact_count: 0,
+        notes: [],
+        result_path: path.join(dir, TASK_FILES.result)
+      }]
+    });
   });
 
   it('gives up at the timeout with exit 1 and reports the task as still running', async () => {

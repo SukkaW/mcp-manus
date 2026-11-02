@@ -40,7 +40,7 @@ export type WaitInput = z.infer<typeof waitInputSchema>;
 
 export const getInputSchema = z.object({
   task_id: taskId,
-  detail: z.enum(['summary', 'full']).default('summary').describe('summary: the structured summary. full: also the complete final message text.')
+  detail: z.enum(['digest', 'summary', 'full']).default('digest').describe('digest: status, a short summary, the pending question, counts and result_path, the file with the complete result. summary: the whole result object inline. full: also the complete final message text.')
 });
 export type GetInput = z.infer<typeof getInputSchema>;
 

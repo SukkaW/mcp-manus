@@ -3,10 +3,10 @@ import { McpServer } from '@modelcontextprotocol/server';
 import type { CallToolResult, ServerContext } from '@modelcontextprotocol/server';
 import { ManusApiError } from 'manus-api';
 import { z } from 'zod';
-import { BridgeError, catalog, confirmTask, createDelegation, deleteTask, downloadTask, getTask, replyToTask, startConfirm, startDelegation, startReply, stopTask, waitForTasks } from '../bridge/delegate';
+import { BridgeError, catalog, confirmTask, createDelegation, deleteTask, digestTask, digestTasks, downloadTask, getTask, replyToTask, startConfirm, startDelegation, startReply, stopTask, waitForTasks } from '../bridge/delegate';
 import type { BridgeContext, StartedTurn, WaitControls } from '../bridge/delegate';
 import { confirmInputSchema, delegateInputSchema, deleteInputSchema, downloadInputSchema, getInputSchema, helpInputSchema, replyInputSchema, stopInputSchema, waitInputSchema } from '../bridge/params';
-import { bridgeResultListSchema, bridgeResultSchema } from '../bridge/result';
+import { bridgeResultSchema, taskDigestListSchema } from '../bridge/result';
 import { describeError } from '../errors';
 import { helpText, INSTRUCTIONS, packageVersion } from '../guidance';
 import type { ContextFactory, McpClientInfo } from './context';
@@ -92,7 +92,7 @@ export function createServer(deps: ServerDeps): McpServer {
       bridge = await bridgeContext(ctx);
       const started = await start(bridge);
       logCall(bridge, tool, startedAt, `${started.settled ? 'settled' : 'task handle'} ${started.loaded.record.task_id ?? ''}`);
-      return started.settled ? toolResultOf(started.settled) : taskHandle(started.loaded.record);
+      return started.settled ? toolResultOf(await digestTask(started.settled)) : taskHandle(started.loaded.record);
     } catch (error) {
       const text = toolError(error);
       bridge?.log?.error(`${tool} failed: ${text}`);
@@ -102,30 +102,31 @@ export function createServer(deps: ServerDeps): McpServer {
 
   server.registerTool('manus_delegate', {
     title: 'Delegate a task to Manus',
-    description: 'Run a task on Manus, a separate agent harness with its own model, MCP connectors, Computer Use and cloud sandbox, and wait for the result. Use it for work that needs this Mac\'s desktop apps or logins (target=local), long research, document or site generation, or Manus connectors; not for small edits or quick lookups. Write a self-contained prompt: Manus does not see this conversation. Returns status, summary, result (when output_schema was given), changed_files, artifacts, pending question and the next step. If the wait runs out, the task keeps running: continue with manus_wait or manus_get. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles. manus_help topic=overview is the full guide.',
+    description: 'Run a task on Manus, a separate agent harness with its own model, MCP connectors, Computer Use and cloud sandbox, and wait for the result. Use it for work that needs this Mac\'s desktop apps or logins (target=local), long research, document or site generation, or Manus connectors; not for small edits or quick lookups. Write a self-contained prompt: Manus does not see this conversation. Returns a digest: status, a short summary, the pending question, counts of the structured result, changed files and artifacts, and result_path, a JSON file with the complete result. If the wait runs out, the task keeps running: continue with manus_wait or manus_get. On a client with MCP tasks (Claude Code CLI) it returns a task handle instead, wait_seconds is ignored, and the same result arrives when the task settles. manus_help topic=overview is the full guide.',
     inputSchema: delegateInputSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
   }, (input, ctx) => (clientWantsTask(ctx)
     ? runTask('manus_delegate', ctx, (bridge) => startDelegation(bridge, input))
-    : run('manus_delegate', ctx, (bridge, controls) => createDelegation(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
+    : run('manus_delegate', ctx, async (bridge, controls) => digestTask(await createDelegation(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })))));
 
   server.registerTool('manus_wait', {
     title: 'Wait for Manus tasks',
-    description: 'Wait for one or more running Manus tasks (started with wait_seconds=0, or still running after manus_delegate returned). mode=any returns as soon as one task needs attention. Returns one result per task in the given order. This call blocks the session; to keep working meanwhile, invoke `mcp-manus` CLI with `mcp-manus wait <task_id>` in a background shell instead and call manus_get when it exits.',
+    description: 'Wait for one or more running Manus tasks (started with wait_seconds=0, or still running after manus_delegate returned). mode=any returns as soon as one task needs attention. Returns one digest per task in the given order; settled lists the task_ids that are no longer running. This call blocks the session; to keep working meanwhile, invoke `mcp-manus` CLI with `mcp-manus wait <task_id>` in a background shell instead and read its output when it exits.',
     inputSchema: waitInputSchema,
-    outputSchema: bridgeResultListSchema,
+    outputSchema: taskDigestListSchema,
     annotations: { readOnlyHint: true, openWorldHint: true }
-  }, (input, ctx) => run('manus_wait', ctx, async (bridge, controls) => ({
-    results: await waitForTasks(bridge, input.task_ids, input.mode, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })
-  })));
+  }, (input, ctx) => run('manus_wait', ctx, async (bridge, controls) => digestTasks(
+    await waitForTasks(bridge, input.task_ids, input.mode, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })
+  )));
 
   server.registerTool('manus_get', {
     title: 'Get a Manus task',
-    description: 'Current status and result of a Manus task without waiting. detail=full adds the complete final message. Also refreshes the local record under task_dir.',
+    description: 'Current status of a Manus task without waiting, as the digest manus_delegate returns. detail=summary returns the whole result object inline, detail=full also the complete final message. Also refreshes the local record under task_dir.',
     inputSchema: getInputSchema,
-    outputSchema: bridgeResultSchema,
     annotations: { readOnlyHint: true, openWorldHint: true }
-  }, (input, ctx) => run('manus_get', ctx, (bridge) => getTask(bridge, input.task_id, input.detail)));
+  }, (input, ctx) => run('manus_get', ctx, async (bridge) => (input.detail === 'digest'
+    ? digestTask(await getTask(bridge, input.task_id, 'summary'))
+    : getTask(bridge, input.task_id, input.detail))));
 
   server.registerTool('manus_reply', {
     title: 'Reply to Manus',
@@ -134,7 +135,7 @@ export function createServer(deps: ServerDeps): McpServer {
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
   }, (input, ctx) => (clientWantsTask(ctx)
     ? runTask('manus_reply', ctx, (bridge) => startReply(bridge, input))
-    : run('manus_reply', ctx, (bridge, controls) => replyToTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
+    : run('manus_reply', ctx, async (bridge, controls) => digestTask(await replyToTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })))));
 
   server.registerTool('manus_confirm', {
     title: 'Confirm a Manus action',
@@ -143,7 +144,7 @@ export function createServer(deps: ServerDeps): McpServer {
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
   }, (input, ctx) => (clientWantsTask(ctx)
     ? runTask('manus_confirm', ctx, (bridge) => startConfirm(bridge, input))
-    : run('manus_confirm', ctx, (bridge, controls) => confirmTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) }))));
+    : run('manus_confirm', ctx, async (bridge, controls) => digestTask(await confirmTask(bridge, input, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })))));
 
   server.registerTool('manus_stop', {
     title: 'Stop a Manus task',

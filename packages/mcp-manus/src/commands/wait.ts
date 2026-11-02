@@ -1,9 +1,14 @@
 /* eslint-disable no-console -- CLI output */
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import process from 'node:process';
 import { wait } from 'foxts/wait';
-import { waitForTasks } from '../bridge/delegate';
+import { digestTask, waitForTasks } from '../bridge/delegate';
+import { bridgeResultSchema, digestOf } from '../bridge/result';
+import type { TaskDigest } from '../bridge/result';
 import { resolvePaths } from '../config/paths';
 import { createContextFactory } from '../mcp/context';
+import { TASK_FILES } from '../records/layout';
 import { findTaskDir, processAlive, readTaskRecord } from '../records/task-record';
 import type { TaskRecord } from '../records/task-record';
 
@@ -17,18 +22,34 @@ export interface WaitOptions {
   timeoutSeconds: number | undefined
 }
 
-interface WaitRow {
-  task_id: string,
-  status: string,
-  task_dir: string
-}
-
 /** True while the MCP server process named in the record is alive. */
 export function followerAlive(record: TaskRecord): boolean {
   return record.follower !== null && processAlive(record.follower.pid);
 }
 
 const settled = (status: string): boolean => status !== 'running' && status !== 'creating';
+
+/** The digest of the round's `result.json`, which the follower writes before it marks task.json settled. */
+async function digestFromDisk(dir: string, record: TaskRecord): Promise<TaskDigest> {
+  if (settled(record.status)) {
+    // Records synced by an older version hold the bare structured output instead.
+    const stored = bridgeResultSchema.safeParse(JSON.parse(await readFile(path.join(dir, TASK_FILES.result), 'utf8').catch(() => 'null')));
+    if (stored.success) return digestOf(stored.data, record.title, record.output_schema);
+  }
+  return {
+    task_id: record.task_id!,
+    title: record.title,
+    status: record.status === 'creating' ? 'running' : (record.status === 'create_failed' ? 'failed' : record.status),
+    task_url: record.task_url,
+    summary: '',
+    pending: null,
+    result_counts: null,
+    changed_file_count: 0,
+    artifact_count: 0,
+    notes: [],
+    result_path: null
+  };
+}
 
 /**
  * `mcp-manus wait <task_id>... [--mode any|all] [--timeout N]` (design D16): watches `task.json` while a
@@ -49,15 +70,13 @@ export async function runWait(taskIds: readonly string[], options: WaitOptions, 
   }
 
   const deadline = options.timeoutSeconds === undefined ? Infinity : now() + options.timeoutSeconds * 1000;
-  const rows = new Map<string, WaitRow>();
+  const rows = new Map<string, TaskDigest>();
   let pending = [...taskIds];
   for (;;) {
     // eslint-disable-next-line no-await-in-loop -- one read per task per second
     const records = await Promise.all(pending.map(async (taskId) => [taskId, await readTaskRecord(dirs.get(taskId)!)] as const));
-    for (let i = 0, len = records.length; i < len; i++) {
-      const [taskId, record] = records[i];
-      rows.set(taskId, { task_id: taskId, status: record.status, task_dir: dirs.get(taskId)! });
-    }
+    // eslint-disable-next-line no-await-in-loop -- see above
+    await Promise.all(records.map(async ([taskId, record]) => rows.set(taskId, await digestFromDisk(dirs.get(taskId)!, record))));
     pending = pending.filter((taskId) => !settled(rows.get(taskId)!.status));
     if (pending.length === 0 || (options.mode === 'any' && pending.length < records.length) || now() >= deadline) break;
 
@@ -73,9 +92,8 @@ export async function runWait(taskIds: readonly string[], options: WaitOptions, 
       const remaining = deadline === Infinity ? FALLBACK_WAIT_SECONDS : Math.max(0, Math.ceil((deadline - now()) / 1000));
       // eslint-disable-next-line no-await-in-loop -- see above
       const results = await waitForTasks(ctx, pending, options.mode, { waitSeconds: remaining });
-      for (let i = 0, len = results.length; i < len; i++) {
-        rows.set(results[i].task_id, { task_id: results[i].task_id, status: results[i].status, task_dir: results[i].task_dir });
-      }
+      // eslint-disable-next-line no-await-in-loop -- see above
+      await Promise.all(results.map(async (result) => rows.set(result.task_id, await digestTask(result))));
       break;
     }
     // eslint-disable-next-line no-await-in-loop -- polling the record file
@@ -83,7 +101,11 @@ export async function runWait(taskIds: readonly string[], options: WaitOptions, 
   }
 
   const results = taskIds.map((taskId) => rows.get(taskId)!);
-  console.log(JSON.stringify({ results }, null, 2));
+  const settledIds: string[] = [];
+  for (let i = 0, len = results.length; i < len; i++) {
+    if (settled(results[i].status)) settledIds.push(results[i].task_id);
+  }
+  console.log(JSON.stringify({ settled: settledIds, results }, null, 2));
   const done = options.mode === 'any' ? results.some((row) => settled(row.status)) : results.every((row) => settled(row.status));
   return done && !results.some((row) => row.status === 'failed') ? 0 : 1;
 }

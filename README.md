@@ -63,7 +63,7 @@ Tasks run either on this Mac (`target=local`: files in a working directory, desk
 
 ## Files and configuration
 
-Everything lives under `~/Manus MCP/` (change it with `MANUS_MCP_ROOT`). Each task gets a folder under `Tasks/<year-month>/` with its report, structured result, transcript and downloaded files. The configuration is `.bridge/config.json`; the API key is never written there.
+Everything lives under `~/Manus MCP/` (change it with `MANUS_MCP_ROOT`). Each task gets a folder under `Tasks/<year-month>/` with its report, complete result (`result.json`), transcript and downloaded files. The tools return a short digest of each task and point at that `result.json`. The configuration is `.bridge/config.json`; the API key is never written there.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

@@ -46,7 +46,7 @@ const ROOT_README = `# Manus MCP
 
 Files kept by mcp-manus, the bridge between Claude Code or Codex and Manus.
 
-- \`Tasks/<year-month>/<task>/\`: one folder per delegated task. \`task.json\` holds the metadata, \`report.md\` the final report, \`result.json\` the structured result, \`transcript.md\` the whole conversation. Local tasks work in \`workspace/\` or \`worktree/\` when no directory was given; sandbox tasks download their files into \`outputs/\`.
+- \`Tasks/<year-month>/<task>/\`: one folder per delegated task. \`task.json\` holds the metadata, \`report.md\` the final report, \`result.json\` the complete result of the latest round, \`transcript.md\` the whole conversation. Local tasks work in \`workspace/\` or \`worktree/\` when no directory was given; sandbox tasks download their files into \`outputs/\`.
 - \`.bridge/\`: configuration (\`config.json\`, which never holds the API key), the task index, the audit log, run logs kept for 14 days, and lock files. Managed by mcp-manus.
 
 Any task folder can be deleted; the task itself stays in Manus. \`mcp-manus list\` shows the tasks recorded here, \`mcp-manus clean --older-than 30d\` lists finished tasks older than 30 days and moves them to the Trash with \`--yes\`, and \`mcp-manus doctor\` checks this directory.

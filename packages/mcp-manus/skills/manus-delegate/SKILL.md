@@ -13,7 +13,7 @@ Manus is a separate agent harness, not one of your tools. It has its own large l
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `manus_delegate` | Start a task and wait for its result.                                                                                                                |
 | `manus_wait`     | Wait for up to 8 running tasks, `mode=any` or `all`.                                                                                                 |
-| `manus_get`      | Read the current status and result without waiting; `detail=full` adds the final message.                                                            |
+| `manus_get`      | Read the current status without waiting; `detail=summary` returns the whole result inline, `detail=full` adds the final message.                     |
 | `manus_reply`    | Answer a question or send a follow-up to the same task.                                                                                              |
 | `manus_confirm`  | Approve or reject an action Manus is waiting on.                                                                                                     |
 | `manus_stop`     | Stop a running task; `manus_reply` can continue it later.                                                                                            |
@@ -21,7 +21,7 @@ Manus is a separate agent harness, not one of your tools. It has its own large l
 | `manus_download` | Fetch artifacts of a finished task to this Mac.                                                                                                      |
 | `manus_help`     | `overview`, `delegation`, `questions`: this guide. `catalog`: connector IDs, skill IDs, profiles, the configured defaults and the mcp-manus version. |
 
-Every tool except `manus_wait` returns one result object: `status`, `task_id`, `task_url`, `task_dir`, `target`, `working_directory`, `agent_profile`, `effort`, `credits`, `summary`, `result`, `changed_files`, `artifacts`, `open_questions`, `pending`, `notes`, `next`. `next` says what to do with that status. `manus_wait` returns `{ results: [...] }` in input order.
+`manus_delegate`, `manus_get`, `manus_reply` and `manus_confirm` return a digest: `task_id`, `title`, `status`, `task_url`, `summary` (cut at 500 characters), `pending`, `result_counts`, `changed_file_count`, `artifact_count`, `notes`, `result_path`. `manus_wait` returns `{ settled, results: [...] }`: the task_ids that are no longer running, and one digest per task in input order. `result_path` is `result.json` in `task_dir`, the complete result of the latest settled round: `status`, `task_id`, `task_url`, `task_dir`, `target`, `working_directory`, `agent_profile`, `effort`, `credits`, `summary` (with the final message), `result`, `changed_files`, `artifacts`, `open_questions`, `pending`, `notes`, `next`; it is null while the task runs. `manus_stop`, `manus_download` and `manus_get` with `detail=summary` or `full` return that complete result inline. `next` says what to do with that status.
 
 Statuses: `completed`, `running`, `needs_input`, `needs_confirmation`, `needs_takeover`, `failed`, `stopped`.
 
@@ -94,10 +94,10 @@ Options:
 
 Waiting:
 
-- Claude Code with MCP tasks: `manus_delegate`, `manus_reply` and `manus_confirm` return a task handle at once, the host polls, and the same result object arrives when the task settles. Keep working meanwhile.
+- Claude Code with MCP tasks: `manus_delegate`, `manus_reply` and `manus_confirm` return a task handle at once, the host polls, and the same digest arrives when the task settles. Keep working meanwhile.
 - Otherwise the call blocks for `wait_seconds` and returns `status=running` when the task is still going. Continue with `manus_wait` or `manus_get`.
 - Several tasks in parallel: call `manus_delegate` once per task with `wait_seconds=0`, then `manus_wait` with every `task_id` and `mode=any`, handle whichever settled, repeat.
-- Without blocking this session: call `manus_delegate` with `wait_seconds=0`, invoke `mcp-manus` CLI with `mcp-manus wait <task_id>... [--mode any|all] [--timeout N]` as a background shell command, and you can keep working, and call `manus_get` with that `task_id` when the shell exits. The server that started the task keeps syncing it while it runs, so the command reads no API key while that server is alive (once it is gone, `wait` says so on stderr and polls the API itself); it prints `{ results: [{ task_id, status, task_dir }] }` and exits 0 once the task has left `running`.
+- Without blocking this session: call `manus_delegate` with `wait_seconds=0`, invoke `mcp-manus` CLI with `mcp-manus wait <task_id>... [--mode any|all] [--timeout N]` as a background shell command, and you can keep working, and read its output when the shell exits. The server that started the task keeps syncing it while it runs, so the command reads no API key while that server is alive (once it is gone, `wait` says so on stderr and polls the API itself); it prints the same `{ settled, results }` as `manus_wait` and exits 0 once the task has left `running`.
 
 ## Questions from Manus
 
@@ -118,14 +118,14 @@ Waiting:
 
 ## Read the result
 
-- `summary` first, then `changed_files`. Verify important changes yourself: run the tests, read the diff.
-- `result` holds the structured output when you passed `output_schema`.
+- The digest first. Open `result_path` only for what the digest leaves out (the full `summary`, `result`, `changed_files`, `artifacts`, `open_questions`), and read just the fields you need, for example with `jq`. Verify important changes yourself: run the tests, read the diff.
+- `result` holds the structured output when you passed `output_schema`. The digest's `result_counts` has one entry per array in it: `count`, and under `by` the items per value of each `enum` property your schema gives the array's items.
 - `artifacts` lists produced files. Sandbox artifacts are downloaded into `task_dir/outputs/` up to the configured budget (`local_path` is set); fetch the rest, or a copy into another folder, with `manus_download`. Download links expire after 48 hours.
 - `open_questions` are points Manus raised without blocking. Tell the user.
 - `notes` explains downgrades, skipped downloads and other deviations.
 - `credits` is what the task has consumed so far, also while it is still running.
 - `status=failed` means Manus declared it could not finish; `summary` has the reason. Continue with `manus_reply` or start over with a sharper brief.
-- The full report is `report.md` in `task_dir`, the whole conversation is `transcript.md`, and `task_url` opens the task in Manus.
+- The full report is `report.md` next to `result.json`, the whole conversation is `transcript.md`, and `task_url` opens the task in Manus.
 
 ## Cost and limits
 

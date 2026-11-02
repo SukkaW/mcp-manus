@@ -31,8 +31,8 @@ import type { Envelope } from './envelope';
 import type { ConfirmInput, DelegateInput, DownloadInput, ReplyInput } from './params';
 import { isActive, trustsTerminal, waitForTask } from './poll';
 import type { WaitForTaskOptions } from './poll';
-import { capResult, nextHint } from './result';
-import type { BridgeResult, Pending } from './result';
+import { capResult, digestOf, nextHint } from './result';
+import type { BridgeResult, Pending, TaskDigest } from './result';
 import { classifyWaiting, deriveStatus, latestErrorText } from './status';
 import { addWorktree, repoRoot } from './worktree';
 
@@ -210,8 +210,9 @@ function pendingFromWaiting(events: readonly TaskEvent[], finalText: string | un
 
 interface BuiltResult {
   result: BridgeResult,
-  finalText: string | undefined,
-  envelopeValue: Record<string, unknown> | undefined
+  /** Uncapped, with the final message: the content of `result.json`. */
+  complete: BridgeResult,
+  finalText: string | undefined
 }
 
 function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: Task, events: readonly TaskEvent[], full: boolean): BuiltResult {
@@ -237,7 +238,7 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
 
   const finalText = finalAssistantMessage(events)?.assistant_message.content;
   let summary = envelope?.summary ?? finalText ?? '';
-  if (full && finalText && finalText !== summary) summary = `${summary}\n\n---\n\n${finalText}`;
+  const withFinalText = (text: string) => (finalText && finalText !== text ? `${text}\n\n---\n\n${finalText}` : text);
   if (status === 'failed') {
     const errorText = latestErrorText(events);
     if (errorText) {
@@ -263,7 +264,7 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
     agent_profile: actual?.agent_profile ?? record.agent_profile.requested,
     effort: actual ? (actual.effort ?? null) : record.effort.requested,
     credits: task.credit_usage ?? record.credits,
-    summary,
+    summary: full ? withFinalText(summary) : summary,
     result: envelope?.result ?? null,
     changed_files: envelope?.changed_files ?? [],
     artifacts: outputAttachments(events).map((attachment, i) => {
@@ -275,7 +276,7 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
     notes,
     next: nextHint(status)
   };
-  return { result: capResult(result, ctx.config.limits.max_return_chars), finalText, envelopeValue: extracted?.value };
+  return { result: capResult(result, ctx.config.limits.max_return_chars), complete: { ...result, summary: withFinalText(summary) }, finalText };
 }
 
 interface SyncOptions {
@@ -316,7 +317,17 @@ export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: 
     }
 
     const built = buildResult(ctx, dir, record, task, events, options.full === true);
+    // `complete` shares this array.
     appendArrayInPlace(built.result.notes, notes);
+
+    // Before task.json, so `mcp-manus wait` never sees a settled status next to the previous round's result.json.
+    if (built.result.status !== 'running') {
+      await writeTaskOutputs(dir, {
+        report: renderReport(record, built.result, built.finalText),
+        result: `${JSON.stringify(built.complete, null, 2)}\n`,
+        transcript: renderTranscript(record, events)
+      });
+    }
 
     record.status = built.result.status;
     record.agent_profile.actual = built.result.agent_profile;
@@ -325,14 +336,6 @@ export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: 
     record.last_synced_at = localIsoString(new Date());
     record.event_cursor = events.at(-1)?.id ?? record.event_cursor;
     await writeTaskRecord(dir, record);
-
-    if (built.result.status !== 'running') {
-      await writeTaskOutputs(dir, {
-        report: renderReport(record, built.result, built.finalText),
-        result: `${JSON.stringify(built.envelopeValue ?? built.result, null, 2)}\n`,
-        transcript: renderTranscript(record, events)
-      });
-    }
     return built.result;
   });
 }
@@ -476,6 +479,20 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
   await audit(ctx, 'task.create', record);
 
   return { loaded: { dir: taskDir.dir, record } };
+}
+
+export async function digestTask(result: BridgeResult): Promise<TaskDigest> {
+  const record = await readTaskRecord(result.task_dir);
+  return digestOf(result, record.title, record.output_schema);
+}
+
+export async function digestTasks(results: readonly BridgeResult[]): Promise<{ settled: string[], results: TaskDigest[] }> {
+  const digests = await Promise.all(results.map(digestTask));
+  const settled: string[] = [];
+  for (let i = 0, len = digests.length; i < len; i++) {
+    if (digests[i].status !== 'running') settled.push(digests[i].task_id);
+  }
+  return { settled, results: digests };
 }
 
 export async function createDelegation(ctx: BridgeContext, input: DelegateInput, controls: WaitControls): Promise<BridgeResult> {
