@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { nullthrow } from 'foxts/guard';
+import { version } from '../../package.json';
 
 /**
  * The guidance layer (design D13). `skills/manus-delegate/SKILL.md` is the single source of the
@@ -49,10 +50,8 @@ export function packageRoot(from = __dirname): string {
 
 export const skillDir = (root = packageRoot()): string => path.join(root, 'skills', SKILL_NAME);
 
-/** This package's version, from its own `package.json`; hosts and agents ask for it after an upgrade. */
-export function packageVersion(root = packageRoot()): string {
-  return (JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as { version: string }).version;
-}
+/** This package's version, inlined from its own `package.json` at build time; hosts and agents ask for it after an upgrade. */
+export const PACKAGE_VERSION = version;
 
 export interface Skill {
   name: string,

@@ -4,7 +4,7 @@ import process from 'node:process';
 import { extractErrorMessage } from 'foxts/extract-error-message';
 import { runCli } from '../cli';
 
-runCli(process.argv.slice(2))
+runCli(process.argv)
   .then((code) => {
     process.exitCode = code;
   })

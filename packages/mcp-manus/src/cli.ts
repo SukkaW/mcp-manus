@@ -12,7 +12,7 @@ import { runSync } from './commands/sync';
 import { runGet, runReply, runRun } from './commands/task';
 import { runWait } from './commands/wait';
 import { describeError } from './errors';
-import { HELP_TOPICS, packageVersion } from './guidance';
+import { HELP_TOPICS, PACKAGE_VERSION } from './guidance';
 
 function duration(value: string): number {
   const ms = parseDuration(value);
@@ -33,7 +33,7 @@ const collect = (value: string, previous: string[] = []): string[] => [...previo
 export function createProgram(exit: (code: number) => void): Command {
   const program = new Command('mcp-manus')
     .description('Use Manus from Claude Code and Codex.')
-    .version(packageVersion(), '-v, --version', 'Print the installed version')
+    .version(PACKAGE_VERSION, '-v, --version', 'Print the installed version')
     .addHelpText('after', `
 Environment:
   MANUS_MCP_ROOT    Root directory (default: ~/Manus MCP)
@@ -73,6 +73,12 @@ The text topics are the manus-delegate skill; the manus_help MCP tool returns th
     .action(async (topic) => {
       if (topic === undefined) program.help();
       exit(await runHelp(topic));
+    });
+
+  program.command('version')
+    .description('Print the installed version')
+    .action(() => {
+      console.log(PACKAGE_VERSION);
     });
 
   program.command('mcp')
@@ -167,7 +173,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     code = exitCode;
   });
   try {
-    await program.parseAsync([...argv], { from: 'user' });
+    await program.parseAsync(argv);
     return code;
   } catch (error) {
     // commander has already printed help, the version or its own error message.

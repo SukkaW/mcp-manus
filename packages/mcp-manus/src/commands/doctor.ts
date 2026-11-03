@@ -16,7 +16,7 @@ import { defaultExecFile } from '../credentials/exec';
 import type { ExecFile } from '../credentials/exec';
 import { findOp, listOpAccounts, matchesOpAccount, opVersion } from '../credentials/onepassword';
 import { describeError } from '../errors';
-import { packageVersion } from '../guidance';
+import { PACKAGE_VERSION } from '../guidance';
 import { directorySize, formatBytes } from '../records/size';
 import { listTasks, readIndex } from '../records/task-record';
 import type { ListedTask } from '../records/task-record';
@@ -195,7 +195,7 @@ export async function checkManusIgnore(tasks: readonly ListedTask[]): Promise<Ch
 }
 
 export async function runDoctor(env: NodeJS.ProcessEnv = process.env): Promise<number> {
-  console.log(`mcp-manus ${packageVersion()}\n`);
+  console.log(`mcp-manus ${PACKAGE_VERSION}\n`);
   const paths = resolvePaths(env);
   const checks: Check[] = [await checkRoot(paths)];
 

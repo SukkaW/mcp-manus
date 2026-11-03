@@ -9,7 +9,7 @@ import { DEFAULT_ENVELOPE, FakeManus, fakeTimers } from '../../test/fake-manus';
 import type { BridgeContext } from '../bridge/delegate';
 import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
-import { packageVersion } from '../guidance';
+import { PACKAGE_VERSION } from '../guidance';
 import { clientLabel } from './context';
 import type { McpClientInfo } from './context';
 import { normalizeClientName } from '../records/layout';
@@ -76,8 +76,8 @@ describe('mcp/server', () => {
     expect(catalog.connectors[0].id).toEqual('gmail');
     expect(catalog.skills[0].id).toEqual('skill-1');
     expect(catalog.local_target_available).toEqual(false);
-    expect(catalog.version).toEqual(packageVersion());
-    expect(client.getInstructions() ?? '').toInclude(`This server is mcp-manus ${packageVersion()}.`);
+    expect(catalog.version).toEqual(PACKAGE_VERSION);
+    expect(client.getInstructions() ?? '').toInclude(`This server is mcp-manus ${PACKAGE_VERSION}.`);
   });
 
   it('returns the guide topics as text without touching the API', async () => {

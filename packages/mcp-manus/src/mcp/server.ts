@@ -8,13 +8,13 @@ import type { BridgeContext, StartedTurn, WaitControls } from '../bridge/delegat
 import { confirmInputSchema, delegateInputSchema, deleteInputSchema, downloadInputSchema, getInputSchema, helpInputSchema, replyInputSchema, stopInputSchema, waitInputSchema } from '../bridge/params';
 import { bridgeResultSchema, taskDigestListSchema } from '../bridge/result';
 import { describeError } from '../errors';
-import { helpText, INSTRUCTIONS, packageVersion } from '../guidance';
+import { helpText, INSTRUCTIONS, PACKAGE_VERSION } from '../guidance';
 import type { ContextFactory, McpClientInfo } from './context';
 import { clientWantsTask, registerTaskHandlers, taskHandle, toolResultOf } from './tasks';
 import { literal } from 'foxts/literal';
 
 export const SERVER_NAME = 'mcp-manus';
-export const SERVER_VERSION = packageVersion();
+export const SERVER_VERSION = PACKAGE_VERSION;
 
 export interface ServerDeps {
   getContext: ContextFactory
