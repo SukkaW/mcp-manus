@@ -45,7 +45,7 @@ export class FakeManus {
   nextScript: TaskStatus[] = ['running', 'stopped'];
   /** Final message and envelope of the next created task. */
   nextFinish: FakeFinish | undefined;
-  /** HTTP status the next `task.detail` calls fail with, for `nextDetailErrorRepeats` calls (the client retries 5xx three times). */
+  /** HTTP status the next `task.detail` calls fail with, for `nextDetailErrorRepeats` calls (the client retries 5xx three times; `Retry-After: 0` keeps a 503 retry from waiting). */
   nextDetailError: number | undefined;
   nextDetailErrorRepeats = 1;
   /** How many `file.detail` calls report `pending` before `uploaded`. */
@@ -59,9 +59,11 @@ export class FakeManus {
   private artifactCounter = 0;
 
   readonly fetch: typeof globalThis.fetch = async (input, init) => {
-    const url = input instanceof URL ? input : new URL(typeof input === 'string' ? input : input.url);
-    const method = init?.method ?? 'GET';
-    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    const { method } = request;
+    const text = url.origin === FAKE_STORAGE ? '' : await request.text();
+    const body = text ? JSON.parse(text) as Record<string, unknown> : undefined;
     this.requests.push({ method, pathname: url.pathname, query: Object.fromEntries(url.searchParams), body });
     if (url.origin === FAKE_STORAGE) return this.storageRoute(method, url.pathname, init?.body);
     return this.route(url.pathname, Object.fromEntries(url.searchParams), body);
@@ -237,7 +239,9 @@ export class FakeManus {
         this.nextDetailError = undefined;
         this.nextDetailErrorRepeats = 1;
       }
-      return json(status, { ok: false, error: { code: 'internal', message: 'injected failure' }, request_id: 'req' });
+      const failure = json(status, { ok: false, error: { code: 'internal', message: 'injected failure' }, request_id: 'req' });
+      failure.headers.set('retry-after', '0');
+      return failure;
     }
     const state = taskId ? this.tasks.get(taskId) : undefined;
     if (!state) return notFound();

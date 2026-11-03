@@ -1,8 +1,8 @@
 import { newQueue } from '@henrygd/queue/rl';
 import type { Queue } from '@henrygd/queue/rl';
 import { extractErrorMessage } from 'foxts/extract-error-message';
-import { isNetworkError } from 'foxts/is-network-error';
-import { wait } from 'foxts/wait';
+import ky, { isHTTPError, isNetworkError } from 'ky';
+import type { KyInstance, SearchParamsOption } from 'ky';
 import type {
   ConfirmActionRequest, ConfirmActionResponse,
   CreateProjectRequest, CreateProjectResponse,
@@ -61,8 +61,7 @@ export interface ManusClientOptions {
   /** Per presigned upload or download, which can carry a whole artifact. */
   transferTimeoutMs?: number,
   /** Shared budget for `task.detail` and `task.listMessages`; see `createPollQueue`. */
-  pollQueue?: PollQueue,
-  sleep?: (ms: number) => Promise<void>
+  pollQueue?: PollQueue
 }
 
 /** One process keeps its polling under `ratePerMinute` requests across all tasks it tracks (design D11). */
@@ -88,14 +87,26 @@ const MAX_RATE_LIMIT_RETRIES = 5;
  */
 const MAX_TRANSIENT_RETRIES = 3;
 const MAX_BACKOFF_MS = 60000;
-const TRAILING_SLASHES = /\/+$/;
 
-function backoffMs(attempt: number, retryAfterHeader: string | null): number {
-  const retryAfter = retryAfterHeader == null ? Number.NaN : Number(retryAfterHeader) * 1000;
-  if (Number.isFinite(retryAfter) && retryAfter > 0) {
-    return Math.min(retryAfter, MAX_BACKOFF_MS);
+type ErrorBody = Partial<ErrorResponse> & Record<string, unknown>;
+
+function parseBody(text: string): ErrorBody | undefined {
+  try {
+    return text ? JSON.parse(text) as ErrorBody : undefined;
+  } catch {
+    return undefined;
   }
-  return Math.min((1000 * (2 ** (attempt - 1))) + (Math.random() * 1000), MAX_BACKOFF_MS);
+}
+
+function apiError(method: string, endpoint: string, status: number, body: ErrorBody | undefined): ManusApiError {
+  return new ManusApiError(
+    body?.error?.message ?? `Manus API ${method} ${endpoint} failed with HTTP ${status}`,
+    {
+      status,
+      code: body?.error?.code ?? (status === 429 ? 'rate_limited' : `http_${status}`),
+      requestId: body?.request_id
+    }
+  );
 }
 
 function headerNumber(headers: Headers, name: string): number | undefined {
@@ -109,18 +120,38 @@ export class ManusClient {
   /** Values of the `x-ratelimit-*` headers from the most recent response. */
   lastRateLimit: RateLimitInfo | undefined;
 
-  private readonly baseUrl: string;
   private readonly fetch: typeof globalThis.fetch;
   private readonly timeoutMs: number;
   private readonly transferTimeoutMs: number;
-  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly api: KyInstance;
 
   constructor(private readonly options: ManusClientOptions) {
-    this.baseUrl = (options.baseUrl ?? MANUS_API_BASE_URL).replace(TRAILING_SLASHES, '');
     this.fetch = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 60000;
     this.transferTimeoutMs = options.transferTimeoutMs ?? 600000;
-    this.sleep = options.sleep ?? wait;
+    this.api = ky.create({
+      prefix: options.baseUrl ?? MANUS_API_BASE_URL,
+      headers: { accept: 'application/json' },
+      // `send` starts the timeout once a request leaves the poll queue; ky's would count the time spent queued.
+      timeout: false,
+      retry: {
+        limit: MAX_RATE_LIMIT_RETRIES + MAX_TRANSIENT_RETRIES,
+        methods: ['get', 'post'],
+        delay: (attempt) => 1000 * (2 ** (attempt - 1)),
+        jitter: (delay) => delay + (Math.random() * 1000),
+        backoffLimit: MAX_BACKOFF_MS,
+        maxRetryAfter: MAX_BACKOFF_MS
+      },
+      hooks: {
+        afterResponse: [({ response }) => {
+          this.lastRateLimit = {
+            limit: headerNumber(response.headers, 'x-ratelimit-limit'),
+            remaining: headerNumber(response.headers, 'x-ratelimit-remaining'),
+            reset: headerNumber(response.headers, 'x-ratelimit-reset')
+          };
+        }]
+      }
+    });
   }
 
   userMe() {
@@ -226,97 +257,54 @@ export class ManusClient {
     return this.request<T>('POST', endpoint, { body });
   }
 
-  private async request<T>(method: 'GET' | 'POST', endpoint: string, init: RequestInit): Promise<T> {
-    const url = new URL(this.baseUrl + endpoint);
-    if (init.query) {
-      const entries = Object.entries(init.query as Record<string, string | number | boolean | undefined>);
-      for (let i = 0, len = entries.length; i < len; i++) {
-        const [key, value] = entries[i];
-        if (value !== undefined) url.searchParams.set(key, String(value));
-      }
-    }
+  /**
+   * Buffers the body inside the attempt, so a connection dropped mid-body is a network error ky can retry.
+   * Reading a clone buffers the original through the tee; rebuilding a `Response` would reject statuses `fetch` accepts.
+   */
+  private readonly send: typeof globalThis.fetch = async (input, init) => {
+    const res = await this.fetch(input, { ...init, signal: AbortSignal.timeout(this.timeoutMs) });
+    if (res.body) await res.clone().arrayBuffer();
+    return res;
+  };
 
-    let retriedAuth = false;
+  private async request<T>(method: 'GET' | 'POST', endpoint: string, init: RequestInit, retriedAuth = false): Promise<T> {
+    const apiKey = await this.options.getApiKey();
+    const { pollQueue } = this.options;
     let rateLimitRetries = 0;
     let transientRetries = 0;
 
-    for (;;) {
-      // eslint-disable-next-line no-await-in-loop -- sequential retry loop
-      const apiKey = await this.options.getApiKey();
-      const headers: Record<string, string> = { 'x-manus-api-key': apiKey, accept: 'application/json' };
-      if (init.body !== undefined) headers['content-type'] = 'application/json';
-
-      const send = async () => {
-        const res = await this.fetch(url, {
-          method,
-          headers,
-          body: init.body === undefined ? undefined : JSON.stringify(init.body),
-          signal: AbortSignal.timeout(this.timeoutMs)
-        });
-        return { res, text: await res.text() };
-      };
-
-      let res: Response;
-      let text: string;
-      try {
-        // eslint-disable-next-line no-await-in-loop -- sequential retry loop
-        ({ res, text } = await (init.poll && this.options.pollQueue ? this.options.pollQueue.add(send) : send()));
-      } catch (error) {
-        if (method === 'GET' && transientRetries < MAX_TRANSIENT_RETRIES && isNetworkError(error)) {
-          transientRetries++;
-          // eslint-disable-next-line no-await-in-loop -- sequential retry loop
-          await this.sleep(backoffMs(transientRetries, null));
-          continue;
+    let res: Response;
+    let text: string;
+    try {
+      res = await this.api(endpoint, {
+        method,
+        headers: { 'x-manus-api-key': apiKey },
+        searchParams: init.query as SearchParamsOption,
+        json: init.body,
+        fetch: pollQueue && init.poll ? (input, options) => pollQueue.add(() => this.send(input, options)) : this.send,
+        retry: {
+          shouldRetry({ error }) {
+            if (isHTTPError(error) && error.response.status === 429) return ++rateLimitRetries <= MAX_RATE_LIMIT_RETRIES;
+            const transient = isHTTPError(error) ? error.response.status >= 500 : isNetworkError(error);
+            return method === 'GET' && transient && ++transientRetries <= MAX_TRANSIENT_RETRIES;
+          }
         }
-        throw new ManusApiError(extractErrorMessage(error) ?? 'request failed', { status: 0, code: 'network', cause: error });
+      });
+      text = await res.text();
+    } catch (error) {
+      if (!isHTTPError(error)) {
+        throw new ManusApiError(extractErrorMessage(isNetworkError(error) ? error.cause : error) ?? 'request failed', { status: 0, code: 'network', cause: error });
       }
-
-      this.lastRateLimit = {
-        limit: headerNumber(res.headers, 'x-ratelimit-limit'),
-        remaining: headerNumber(res.headers, 'x-ratelimit-remaining'),
-        reset: headerNumber(res.headers, 'x-ratelimit-reset')
-      };
-
-      let json: Partial<ErrorResponse> & Record<string, unknown> | undefined;
-      try {
-        json = text ? JSON.parse(text) as Partial<ErrorResponse> & Record<string, unknown> : undefined;
-      } catch {
-        json = undefined;
-      }
-
-      if (json && res.ok && json.ok !== false) {
-        return json as T;
-      }
-
-      if (!retriedAuth && res.status === 401 && this.options.onUnauthorized) {
-        retriedAuth = true;
-        // eslint-disable-next-line no-await-in-loop -- sequential retry loop
+      if (!retriedAuth && error.response.status === 401 && this.options.onUnauthorized) {
         await this.options.onUnauthorized();
-        continue;
+        return this.request<T>(method, endpoint, init, true);
       }
-
-      if (rateLimitRetries < MAX_RATE_LIMIT_RETRIES && res.status === 429) {
-        rateLimitRetries++;
-        // eslint-disable-next-line no-await-in-loop -- sequential retry loop
-        await this.sleep(backoffMs(rateLimitRetries, res.headers.get('retry-after')));
-        continue;
-      }
-
-      if (method === 'GET' && transientRetries < MAX_TRANSIENT_RETRIES && res.status >= 500) {
-        transientRetries++;
-        // eslint-disable-next-line no-await-in-loop -- sequential retry loop
-        await this.sleep(backoffMs(transientRetries, res.headers.get('retry-after')));
-        continue;
-      }
-
-      throw new ManusApiError(
-        json?.error?.message ?? `Manus API ${method} ${endpoint} failed with HTTP ${res.status}`,
-        {
-          status: res.status,
-          code: json?.error?.code ?? (res.status === 429 ? 'rate_limited' : `http_${res.status}`),
-          requestId: json?.request_id
-        }
-      );
+      // ky parses `data` only for a JSON content type and leaves any other body as text.
+      throw apiError(method, endpoint, error.response.status, typeof error.data === 'string' ? parseBody(error.data) : error.data as ErrorBody | undefined);
     }
+
+    const json = parseBody(text);
+    if (json && json.ok !== false) return json as T;
+    throw apiError(method, endpoint, res.status, json);
   }
 }

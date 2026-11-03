@@ -80,7 +80,7 @@ describe('mcp/tasks', () => {
       return Promise.resolve({
         config,
         paths: resolvePaths({ MANUS_MCP_ROOT: root }),
-        client: new ManusClient({ getApiKey: () => 'test-key', fetch: fake.fetch, sleep: () => Promise.resolve() }),
+        client: new ManusClient({ getApiKey: () => 'test-key', fetch: fake.fetch }),
         env: {},
         clientName,
         clientVersion: clientInfo?.version ?? null,
@@ -198,7 +198,7 @@ describe('mcp/tasks', () => {
     expect((await client.request('tasks/cancel', { taskId: 'manus-nope-1' })).error?.code).toEqual(-32602);
 
     const handle = await delegate();
-    fake.nextDetailError = 500;
+    fake.nextDetailError = 503;
     fake.nextDetailErrorRepeats = 4;
     const failed = await client.request('tasks/get', { taskId: handle });
     expect(failed.error?.code).toEqual(-32603);
