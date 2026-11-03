@@ -86,6 +86,16 @@ export interface DownloadOutcome {
 
 const emptyOutputs = (record: TaskRecord): TaskOutputsRecord => record.outputs ?? { files: [], skipped: [] };
 
+/** Deletes the files a download pass added to `before`, for a pass whose record write never happened: unlisted, they would be fetched again under another name. */
+export async function removeAddedOutputs(dir: string, before: TaskOutputsRecord | null, after: TaskOutputsRecord): Promise<void> {
+  const kept = new Set<string>();
+  for (let i = 0, len = before?.files.length ?? 0; i < len; i++) kept.add(before!.files[i].local_path);
+  for (let i = 0, len = after.files.length; i < len; i++) {
+    // eslint-disable-next-line no-await-in-loop -- a handful of files
+    if (!kept.has(after.files[i].local_path)) await rm(path.resolve(dir, after.files[i].local_path), { force: true });
+  }
+}
+
 /**
  * Downloads the final answer's attachments into `outputs/` under the per-task budget. Files
  * already fetched or skipped are left alone, so repeated syncs cost nothing (design D5, D14.6).

@@ -1,16 +1,20 @@
 /* eslint-disable no-console -- captures the command's output */
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
+import { ManusClient } from 'manus-api';
+import { DEFAULT_ENVELOPE, FakeManus, fakeTimers } from '../../test/fake-manus';
+import { createDelegation, replyToTask } from '../bridge/delegate';
 import type { BridgeResult } from '../bridge/result';
+import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
 import { TASK_FILES } from '../records/layout';
-import { createTaskDirectory, newTaskRecord, readTaskRecord, writeTaskRecord } from '../records/task-record';
+import { createTaskDirectory, currentTurn, newTaskRecord, readTaskRecord, writeTaskRecord } from '../records/task-record';
 import type { TaskRecord } from '../records/task-record';
 import { followerAlive, runWait } from './wait';
 
@@ -114,6 +118,70 @@ describe('commands/wait', () => {
     const code = await runWait(['task-stale-0000000000'], { mode: 'all', timeoutSeconds: 3 }, env, () => now, sleep);
     expect(code).toEqual(1);
     expect((JSON.parse(output.join('\n')) as { results: Array<{ status: string }> }).results[0].status).toEqual('running');
+  });
+
+  it('polls the API for a stale record that no server follows', async () => {
+    const fake = new FakeManus();
+    const paths = resolvePaths(env);
+    // The turn starts ten minutes ago on the real clock, which the CLI uses: past the grace, the fallback takes the API's stop at once.
+    const ctx = { config: defaultConfig(), paths, client: new ManusClient({ getApiKey: () => 'test-key', fetch: fake.fetch }), env: {}, clientName: 'claude' as const, clientVersion: null, clientLabel: 'Claude', timers: fakeTimers(Date.now() - 10 * 60 * 1000) };
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    await replyToTask(ctx, { task_id: first.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+    fake.finishWith(first.task_id, { ...DEFAULT_ENVELOPE, summary: 'Turn two.' });
+    fake.script(first.task_id, ['stopped']);
+    // What a server without the stale-turn guard wrote right after the reply.
+    const record = await readTaskRecord(first.task_dir);
+    record.status = 'completed';
+    record.last_synced_at = currentTurn(record).started_at;
+    await writeTaskRecord(first.task_dir, record);
+    await mkdir(path.dirname(paths.configFile), { recursive: true });
+    await writeFile(paths.configFile, '{"version":1}');
+
+    const realFetch = fetch;
+    globalThis.fetch = fake.fetch;
+    output.length = 0;
+    try {
+      expect(await runWait([first.task_id], { mode: 'all', timeoutSeconds: undefined }, { ...env, MANUS_API_KEY: 'test-key' })).toEqual(0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    const printed = JSON.parse(output.join('\n')) as { results: Array<{ status: string, summary: string }> };
+    expect(printed.results[0].status).toEqual('completed');
+    expect(printed.results[0].summary).toInclude('Turn two.');
+  });
+
+  it('keeps polling the API when a reply opens a turn during the fallback', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running', 'running'];
+    const paths = resolvePaths(env);
+    // The CLI uses the real clock; the turns start now, so turn 2 is still within the grace.
+    const ctx = { config: defaultConfig(), paths, client: new ManusClient({ getApiKey: () => 'test-key', fetch: fake.fetch }), env: {}, clientName: 'claude' as const, clientVersion: null, clientLabel: 'Claude', timers: fakeTimers(Date.now()) };
+    const started = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 0 });
+    await mkdir(path.dirname(paths.configFile), { recursive: true });
+    await writeFile(paths.configFile, '{"version":1}');
+
+    let armed = true;
+    // The reply lands during the fallback's first poll, which then reads turn 1's stop.
+    const hooked: typeof fetch = async (input, init) => {
+      if (armed && new URL(new Request(input, init).url).pathname === '/v2/task.detail') {
+        armed = false;
+        await replyToTask(ctx, { task_id: started.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+        fake.finishWith(started.task_id, { ...DEFAULT_ENVELOPE, summary: 'Turn two.' });
+        fake.script(started.task_id, ['stopped', 'running', 'stopped'], 2);
+      }
+      return fake.fetch(input, init);
+    };
+    const realFetch = fetch;
+    globalThis.fetch = hooked;
+    output.length = 0;
+    try {
+      expect(await runWait([started.task_id], { mode: 'all', timeoutSeconds: undefined }, { ...env, MANUS_API_KEY: 'test-key' })).toEqual(0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    const printed = JSON.parse(output.join('\n')) as { results: Array<{ status: string, summary: string }> };
+    expect(printed.results[0].status).toEqual('completed');
+    expect(printed.results[0].summary).toInclude('Turn two.');
   });
 
   it('gives up at the timeout with exit 1 and reports the task as still running', async () => {

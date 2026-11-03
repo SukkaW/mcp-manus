@@ -2,12 +2,14 @@ import process from 'node:process';
 import { localIsoString } from '../records/layout';
 import { currentTurn, readTaskRecord, withTaskLock, writeTaskRecord } from '../records/task-record';
 import { describeError } from '../errors';
-import { loadTask, syncTask, waitingConfirmed } from './delegate';
+import { outcomeSync, staleTurnWait, syncTask, waitingConfirmed } from './delegate';
 import type { BridgeContext, LoadedTask } from './delegate';
 import { waitForTask } from './poll';
 
 /** Longer than any Manus task so far; the server process usually ends first, and `mcp-manus wait` then falls back to the API. */
 const FOLLOW_MS = 24 * 60 * 60 * 1000;
+/** Nothing waits on the follower, so it outwaits a reply's send with all its retries, or another sync's downloads, instead of giving up after 15 s. */
+const FOLLOWER_LOCK_WAIT_MS = 15 * 60 * 1000;
 
 const active = new Map<string, Promise<void>>();
 
@@ -21,7 +23,7 @@ async function markFollower(ctx: BridgeContext, loaded: LoadedTask, follower: { 
     const record = await readTaskRecord(loaded.dir);
     record.follower = follower;
     await writeTaskRecord(loaded.dir, record);
-  });
+  }, FOLLOWER_LOCK_WAIT_MS);
 }
 
 /**
@@ -33,6 +35,7 @@ export function followTask(ctx: BridgeContext, loaded: LoadedTask): void {
   const taskId = loaded.record.task_id;
   if (!taskId || active.has(taskId)) return;
   const run = (async () => {
+    let next: LoadedTask | undefined;
     try {
       await markFollower(ctx, loaded, { pid: process.pid, started_at: localIsoString(new Date()) });
       const outcome = await waitForTask({
@@ -40,15 +43,14 @@ export function followTask(ctx: BridgeContext, loaded: LoadedTask): void {
         client: ctx.client,
         taskId,
         deadline: (ctx.timers?.now ?? Date.now)() + FOLLOW_MS,
-        // Turn 2 onwards starts right after sendMessage, when `task.detail` still shows the previous stopped (P0 T11).
-        requireRunningFirst: currentTurn(loaded.record).n > 1,
+        ...staleTurnWait(loaded.record, (ctx.timers?.now ?? Date.now)()),
         confirmWaiting: () => waitingConfirmed(ctx, taskId)
       });
-      // Other calls may have synced the record meanwhile; sync the copy on disk, not the one loaded at the start.
-      const fresh = await loadTask(ctx, taskId);
-      fresh.record.follower = null;
-      await syncTask(ctx, fresh, { task: outcome.task, fetchEvents: outcome.settled, settled: outcome.settled });
-      ctx.log?.info(`follower ${taskId} ended with ${fresh.record.status}`);
+      const watched = currentTurn(loaded.record).n;
+      const result = await syncTask(ctx, loaded, { ...outcomeSync(outcome), clearFollower: true, lockWaitMs: FOLLOWER_LOCK_WAIT_MS });
+      // A reply sent meanwhile opened a turn this follower did not watch; a new follower takes it over.
+      if (result.status === 'running' && currentTurn(loaded.record).n !== watched) next = loaded;
+      ctx.log?.info(`follower ${taskId} ended with ${loaded.record.status}`);
     } catch (error) {
       ctx.log?.error(`follower ${taskId} failed: ${describeError(error)}`);
       try {
@@ -58,6 +60,7 @@ export function followTask(ctx: BridgeContext, loaded: LoadedTask): void {
       }
     } finally {
       active.delete(taskId);
+      if (next) followTask(ctx, next);
     }
   })();
   active.set(taskId, run);

@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
+import { mock } from 'node:test';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
 import { wait } from 'foxts/wait';
@@ -11,7 +13,7 @@ import { resolvePaths } from '../config/paths';
 import type { BridgePaths } from '../config/paths';
 import { locksDir, TASK_FILES } from './layout';
 import {
-  appendIndex, createTaskDirectory, findTaskDir, mergeNewEvents, newTaskRecord, processAlive, readRawEvents, readTaskRecord, withTaskLock, writeTaskRecord
+  appendIndex, createTaskDirectory, findTaskDir, LockTimeoutError, mergeNewEvents, newTaskRecord, processAlive, readRawEvents, readTaskRecord, withTaskLock, writeTaskRecord
 } from './task-record';
 import type { TaskRecord } from './task-record';
 
@@ -111,6 +113,55 @@ describe('records/task-record', () => {
     await mkdir(orphaned, { recursive: true });
     await writeFile(path.join(orphaned, 'pid'), String(child.pid));
     expect(await withTaskLock(paths, 'lock03', () => Promise.resolve('ran'))).toEqual('ran');
+  });
+
+  it('keeps a held lock fresh, so a long hold is not taken for a dead one', async () => {
+    const lock = path.join(locksDir(paths), 'lock04.lock');
+    mock.timers.enable({ apis: ['setInterval'] });
+    try {
+      await withTaskLock(paths, 'lock04', async () => {
+        const old = new Date(Date.now() - 120000);
+        await utimes(lock, old, old);
+        mock.timers.tick(15000);
+        // The refresh's utimes runs on its own; poll for it with a limit instead of a fixed wait.
+        for (let i = 0; i < 200; i++) {
+          // eslint-disable-next-line no-await-in-loop -- polling for the refresh
+          if (Date.now() - (await stat(lock)).mtimeMs < 5000) break;
+          // eslint-disable-next-line no-await-in-loop -- see above
+          await wait(10);
+        }
+        expect(Date.now() - (await stat(lock)).mtimeMs).toBeLessThan(5000);
+      });
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('keeps the pid file a bare pid and leaves a lock that another holder took over', async () => {
+    const lock = path.join(locksDir(paths), 'lock05.lock');
+    await withTaskLock(paths, 'lock05', async () => {
+      // Older mcp-manus versions read this file as a number.
+      expect(await readFile(path.join(lock, 'pid'), 'utf8')).toEqual(String(process.pid));
+      await rm(lock, { recursive: true, force: true });
+      await mkdir(lock);
+      await writeFile(path.join(lock, 'pid'), String(process.pid));
+      await writeFile(path.join(lock, 'token'), 'another-holder');
+    });
+    expect(await readFile(path.join(lock, 'token'), 'utf8')).toEqual('another-holder');
+  });
+
+  it('waits for a held lock as long as the caller allows', async () => {
+    let release!: () => void;
+    const held = withTaskLock(paths, 'lock06', () => new Promise<void>((resolve) => {
+      release = resolve;
+    }));
+    await wait(50);
+    await expect(withTaskLock(paths, 'lock06', () => Promise.resolve('ran'), 100)).toBeRejectedWith(LockTimeoutError, 'being updated by another mcp-manus process');
+    const patient = withTaskLock(paths, 'lock06', () => Promise.resolve('ran'), 5000);
+    await wait(300);
+    release();
+    await held;
+    expect(await patient).toEqual('ran');
   });
 
   it('counts a process it may not signal as alive', async () => {

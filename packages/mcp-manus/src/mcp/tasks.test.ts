@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'mocha';
@@ -7,16 +8,17 @@ import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import type { StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import { ManusClient } from 'manus-api';
-import { FakeManus, fakeTimers } from '../../test/fake-manus';
+import { DEFAULT_ENVELOPE, FakeManus, fakeTimers } from '../../test/fake-manus';
+import { createDelegation, digestTasks, getTask, replyToTask, waitForTasks } from '../bridge/delegate';
 import type { BridgeContext } from '../bridge/delegate';
 import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
-import { normalizeClientName } from '../records/layout';
-import { findTaskDir, readTaskRecord } from '../records/task-record';
+import { locksDir, normalizeClientName, TASK_FILES } from '../records/layout';
+import { currentTurn, findTaskDir, readTaskRecord, withSyncLock, withTaskLock } from '../records/task-record';
 import { clientLabel } from './context';
 import type { McpClientInfo } from './context';
 import { createServer } from './server';
-import { TASKS_EXTENSION, taskHandleId } from './tasks';
+import { cancelTask, getTaskState, TASKS_EXTENSION, taskHandleId } from './tasks';
 
 interface RpcResponse {
   result?: Record<string, unknown>,
@@ -228,5 +230,150 @@ describe('mcp/tasks', () => {
 
   it('kept the server free of out-of-band errors', () => {
     expect(serverErrors).toEqual([]);
+  });
+});
+
+describe('mcp/tasks with parallel writers', () => {
+  let root: string;
+  before(async () => {
+    root = await mkdtemp(path.join(tmpdir(), 'mcp-manus-tasks-race-'));
+  });
+  after(() => rm(root, { recursive: true, force: true }));
+
+  /** A context whose client hands the next request to an endpoint in `hooks` to that hook, once. */
+  function hookedContext(fake: FakeManus) {
+    const hooks = new Map<string, (forward: () => Promise<Response>) => Promise<Response>>();
+    const ctx: BridgeContext = {
+      config: defaultConfig(),
+      paths: resolvePaths({ MANUS_MCP_ROOT: root }),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        fetch(input, init) {
+          const { pathname } = new URL(input instanceof Request ? input.url : String(input));
+          const hook = hooks.get(pathname);
+          if (!hook) return fake.fetch(input, init);
+          hooks.delete(pathname);
+          return hook(() => fake.fetch(input, init));
+        }
+      }),
+      env: {},
+      clientName: 'claude',
+      clientVersion: null,
+      clientLabel: 'Claude',
+      timers: fakeTimers()
+    };
+    return { ctx, hooks };
+  }
+
+  it('keeps a turn a reply opened while tasks/get read the task', async () => {
+    const fake = new FakeManus();
+    const { ctx, hooks } = hookedContext(fake);
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    await replyToTask(ctx, { task_id: first.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+    fake.script(first.task_id, ['running']);
+    hooks.set('/v2/task.detail', async (forward) => {
+      const response = await forward();
+      await replyToTask(ctx, { task_id: first.task_id, message: 'Third turn' }, { waitSeconds: 0 });
+      return response;
+    });
+
+    expect((await getTaskState(ctx, taskHandleId(first.task_id, 2))).status).toEqual('working');
+    const turn = currentTurn(await readTaskRecord(first.task_dir));
+    expect(turn.n).toEqual(3);
+    expect(turn.seen_running).toEqual(false);
+  });
+
+  it('answers working when a reply opened a turn before tasks/get synced the previous one', async () => {
+    const fake = new FakeManus();
+    const { ctx, hooks } = hookedContext(fake);
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    await replyToTask(ctx, { task_id: first.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+    const handle = taskHandleId(first.task_id, 2);
+    fake.script(first.task_id, ['running']);
+    expect((await getTaskState(ctx, handle)).status).toEqual('working');
+    fake.script(first.task_id, ['stopped']);
+    hooks.set('/v2/task.detail', async (forward) => {
+      const response = await forward();
+      await replyToTask(ctx, { task_id: first.task_id, message: 'Third turn' }, { waitSeconds: 0 });
+      return response;
+    });
+
+    expect((await getTaskState(ctx, handle)).status).toEqual('working');
+  });
+
+  it('reports a broken task.json instead of hiding it behind the optional seen_running write', async () => {
+    const fake = new FakeManus();
+    const { ctx, hooks } = hookedContext(fake);
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    await replyToTask(ctx, { task_id: first.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+    fake.script(first.task_id, ['running']);
+    hooks.set('/v2/task.detail', async (forward) => {
+      const response = await forward();
+      await writeFile(path.join(first.task_dir, TASK_FILES.record), '{');
+      return response;
+    });
+
+    await expect(getTaskState(ctx, taskHandleId(first.task_id, 2))).toBeRejected();
+  });
+
+  it('answers instead of failing when another sync holds a task', async () => {
+    const fake = new FakeManus();
+    const { ctx } = hookedContext(fake);
+    const replied = await createDelegation(ctx, { prompt: 'Reply to me', target: 'sandbox' }, { waitSeconds: 600 });
+    const polled = await createDelegation(ctx, { prompt: 'Poll me', target: 'sandbox' }, { waitSeconds: 600 });
+    fake.nextScript = ['running', 'running'];
+    const free = await createDelegation(ctx, { prompt: 'Not locked', target: 'sandbox' }, { waitSeconds: 0 });
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('report.md', '# Report')] };
+    // Its sync downloads, then cannot write: another call keeps its record lock.
+    const written = await createDelegation(ctx, { prompt: 'Cannot write', target: 'sandbox' }, { waitSeconds: 0 });
+    const releases: Array<() => void> = [];
+    const hold = (lock: typeof withTaskLock) => async (result: { task_dir: string }) => lock(ctx.paths, (await readTaskRecord(result.task_dir)).short_id, () => new Promise<void>((resolve) => {
+      releases.push(resolve);
+    }));
+    const held = Promise.all([...[replied, polled].map(hold(withSyncLock)), hold(withTaskLock)(written)]);
+
+    const [reply, waited, state] = await Promise.all([
+      replyToTask(ctx, { task_id: replied.task_id, message: 'Second turn' }, { waitSeconds: 0 }),
+      waitForTasks(ctx, [polled.task_id, free.task_id, written.task_id], 'all', { waitSeconds: 0 }),
+      getTaskState(ctx, taskHandleId(polled.task_id, 1))
+    ]);
+    const report = path.join(written.task_dir, 'outputs', 'report.md');
+    const leftAfterTimeout = existsSync(report);
+    for (let i = 0, len = releases.length; i < len; i++) releases[i]();
+    await held;
+
+    // The reply reached Manus once and is answered from a read-only look.
+    expect(fake.requests.filter((request) => request.pathname === '/v2/task.sendMessage').length).toEqual(1);
+    expect(reply.status).toEqual('running');
+    expect(reply.notes.some((note) => note.startsWith('Another mcp-manus call is syncing this task'))).toEqual(true);
+    // One locked task does not cost manus_wait the others.
+    expect(waited.map((result) => result.task_id)).toEqual([polled.task_id, free.task_id, written.task_id]);
+    expect(waited[0].notes.some((note) => note.startsWith('Another mcp-manus call is syncing this task'))).toEqual(true);
+    expect(waited[1].status).toEqual('running');
+    // A settled read-only answer has no result.json of its own round to point at.
+    const digests = await digestTasks(waited);
+    expect(digests.results[0].status).toEqual('completed');
+    expect(digests.results[0].result_path).toEqual(null);
+    expect(state.status).toEqual('working');
+    // The file the blocked write could not list was removed, so the next sync downloads it in place.
+    expect(leftAfterTimeout).toEqual(false);
+    expect((await getTask(ctx, written.task_id, 'summary')).artifacts[0].local_path).toEqual(report);
+  }).timeout(30000);
+
+  it('stops the task under the lock in tasks/cancel', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running', 'running'];
+    const { ctx, hooks } = hookedContext(fake);
+    const started = await createDelegation(ctx, { prompt: 'Long job', target: 'sandbox' }, { waitSeconds: 0 });
+    const lockFile = path.join(locksDir(ctx.paths), `${(await readTaskRecord(started.task_dir)).short_id}.lock`);
+    let lockedStop = false;
+    hooks.set('/v2/task.stop', (forward) => {
+      lockedStop = existsSync(lockFile);
+      return forward();
+    });
+
+    await cancelTask(ctx, taskHandleId(started.task_id, 1));
+    expect(lockedStop).toEqual(true);
+    expect(currentTurn(await readTaskRecord(started.task_dir)).cancelled_at).not.toEqual(null);
   });
 });

@@ -1,7 +1,9 @@
-import { appendFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { appendFile, mkdir, readdir, readFile, rm, stat, utimes } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { writeFile } from 'atomically';
+import { noop } from 'foxts/noop';
 import { wait } from 'foxts/wait';
 import type { AgentEffort, AgentProfile, TaskEvent } from 'manus-api';
 import type { BridgeStatus } from '../bridge/result';
@@ -318,8 +320,10 @@ export async function findTaskDir(paths: BridgePaths, taskId: string): Promise<s
   return undefined;
 }
 
-/** A lock held longer than this, or whose owner pid has exited, is treated as left behind by a dead process (design D14.7). */
+/** A lock not touched for this long, or whose owner pid has exited, is treated as left behind by a dead process (design D14.7). */
 const LOCK_STALE_MS = 60000;
+/** The holder touches the lock this often, so a long hold (a reply's send to Manus) is not taken for a dead one. */
+const LOCK_REFRESH_MS = 15000;
 const LOCK_WAIT_MS = 15000;
 const LOCK_POLL_MS = 250;
 
@@ -341,18 +345,42 @@ export function processAlive(pid: number): boolean {
   }
 }
 
-/** One writer per task directory, across mcp-manus processes (design D14.7). */
-export async function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: () => Promise<T>): Promise<T> {
+/** Another holder kept the lock for longer than the caller would wait. */
+export class LockTimeoutError extends Error {
+  override readonly name = 'LockTimeoutError';
+}
+
+/** One writer per task directory, across mcp-manus processes (design D14.7). `waitMs` bounds the wait for another holder. */
+export function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: () => Promise<T>, waitMs = LOCK_WAIT_MS): Promise<T> {
+  return withLock(paths, shortId, `${shortId}.lock`, fn, waitMs);
+}
+
+/**
+ * One sync per task at a time, across mcp-manus processes: its API reads, downloads and record write
+ * stay in order, and two syncs never download the same file. Writers that only touch the record take
+ * the task lock alone, so they are not held up by downloads.
+ */
+export function withSyncLock<T>(paths: BridgePaths, shortId: string, fn: () => Promise<T>, waitMs = LOCK_WAIT_MS): Promise<T> {
+  return withLock(paths, shortId, `${shortId}.sync.lock`, fn, waitMs);
+}
+
+async function withLock<T>(paths: BridgePaths, shortId: string, name: string, fn: () => Promise<T>, waitMs: number): Promise<T> {
   const dir = locksDir(paths);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const lock = path.join(dir, `${shortId}.lock`);
+  const lock = path.join(dir, name);
+  const ownerFile = path.join(lock, 'pid');
+  // In a file of its own, so mcp-manus versions that read `pid` as a bare number still can.
+  const tokenFile = path.join(lock, 'token');
+  const token = randomUUID();
   const started = Date.now();
   for (;;) {
     try {
       // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
       await mkdir(lock);
       // eslint-disable-next-line no-await-in-loop -- runs once, after the exclusive mkdir succeeded
-      await writeFile(path.join(lock, 'pid'), String(process.pid), { mode: 0o600 });
+      await writeFile(ownerFile, String(process.pid), { mode: 0o600 });
+      // eslint-disable-next-line no-await-in-loop -- see above
+      await writeFile(tokenFile, token, { mode: 0o600 });
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
@@ -364,7 +392,7 @@ export async function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: (
       age = Date.now() - (await stat(lock)).mtimeMs;
       // The pid file lands right after mkdir; a lock seen without one is judged by age alone.
       // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
-      owner = Number(await readFile(path.join(lock, 'pid'), 'utf8').catch(() => '0'));
+      owner = Number(await readFile(ownerFile, 'utf8').catch(() => '0'));
     } catch {
       continue;
     }
@@ -373,15 +401,22 @@ export async function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: (
       await rm(lock, { recursive: true, force: true });
       continue;
     }
-    if (Date.now() - started > LOCK_WAIT_MS) {
-      throw new Error(`Task ${shortId} is being updated by another mcp-manus process; try again in a moment.`);
+    if (Date.now() - started > waitMs) {
+      throw new LockTimeoutError(`Task ${shortId} is being updated by another mcp-manus process; try again in a moment.`);
     }
     // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
     await wait(LOCK_POLL_MS);
   }
+  const refresh = setInterval(() => {
+    const now = new Date();
+    utimes(lock, now, now).catch(noop);
+  }, LOCK_REFRESH_MS);
+  refresh.unref();
   try {
     return await fn();
   } finally {
-    await rm(lock, { recursive: true, force: true });
+    clearInterval(refresh);
+    // A lock judged stale and taken over belongs to its new holder.
+    if (await readFile(tokenFile, 'utf8').catch(() => '') === token) await rm(lock, { recursive: true, force: true });
   }
 }

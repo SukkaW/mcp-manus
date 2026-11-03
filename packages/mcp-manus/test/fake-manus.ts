@@ -7,6 +7,8 @@ export interface FakeTaskState {
   /** Status returned by successive `task.detail` calls; the last one repeats. */
   statusScript: TaskStatus[],
   detailCalls: number,
+  /** The first `statusScript` index whose `stopped` ends the turn; earlier stops are stale and add no events. */
+  finishAt: number,
   finished: boolean,
   finish: FakeFinish
 }
@@ -116,10 +118,11 @@ export class FakeManus {
     this.state(taskId).finish = { envelope, text, attachments };
   }
 
-  script(taskId: string, statuses: TaskStatus[]): void {
+  script(taskId: string, statuses: TaskStatus[], finishAt = 0): void {
     const state = this.state(taskId);
     state.statusScript = statuses;
     state.detailCalls = 0;
+    state.finishAt = finishAt;
     state.finished = false;
   }
 
@@ -175,6 +178,7 @@ export class FakeManus {
         // The API keeps reporting the previous `stopped` for a moment (P0 T11).
         state.statusScript = ['stopped', 'running', 'stopped'];
         state.detailCalls = 0;
+        state.finishAt = 0;
         state.finished = false;
         return json(200, { ok: true, task_id: state.task.id });
       }
@@ -184,6 +188,7 @@ export class FakeManus {
         state.events.push(this.event('user_stop'), this.event('status_update', { status_update: { agent_status: 'stopped', brief: 'Manus has stopped' } }));
         state.statusScript = ['stopped'];
         state.detailCalls = 0;
+        state.finishAt = 0;
         state.finished = true;
         return json(200, { ok: true });
       }
@@ -197,6 +202,7 @@ export class FakeManus {
         if (!state) return notFound();
         state.statusScript = ['waiting', 'running', 'stopped'];
         state.detailCalls = 0;
+        state.finishAt = 0;
         state.finished = false;
         return json(200, { ok: true, task_id: state.task.id, confirmed: true });
       }
@@ -224,6 +230,7 @@ export class FakeManus {
       events: [this.event('user_message', { user_message: { content: message?.content ?? '' } }), this.event('status_update', { status_update: { agent_status: 'running' } })],
       statusScript: this.nextScript,
       detailCalls: 0,
+      finishAt: 0,
       finished: false,
       finish: this.nextFinish ?? { envelope: DEFAULT_ENVELOPE, text: 'Done.' }
     });
@@ -249,7 +256,7 @@ export class FakeManus {
     state.detailCalls++;
     state.task.status = status;
     state.task.credit_usage = state.detailCalls;
-    if (status === 'stopped' && !state.finished) {
+    if (status === 'stopped' && !state.finished && state.detailCalls > state.finishAt) {
       state.finished = true;
       const finishEvents = [
         this.event('assistant_message', { assistant_message: { content: state.finish.text, delivery_kind: 'result', attachments: state.finish.attachments } }),

@@ -9,7 +9,7 @@ import { isActive, NOT_FOUND_GRACE_MS, STALE_TERMINAL_GRACE_MS, trustsTerminal }
 import type { BridgeResult } from '../bridge/result';
 import { describeError } from '../errors';
 import { localIsoString } from '../records/layout';
-import { currentTurn, withTaskLock, writeTaskRecord } from '../records/task-record';
+import { currentTurn, LockTimeoutError, readTaskRecord, withTaskLock, writeTaskRecord } from '../records/task-record';
 import type { TaskRecord, TaskTurn } from '../records/task-record';
 
 /** MCP Tasks extension (SEP-2663), served to clients that declare it on the request (design D3). */
@@ -120,6 +120,18 @@ async function loadHandle(ctx: BridgeContext, handle: string): Promise<LoadedTas
  * state, so a resumed Claude Code session gets its answer from a fresh process (design D2).
  * Only the current turn is tracked; a handle of an earlier turn reports the current state.
  */
+/** Updates turn `n` on the record on disk, under the lock; a turn a reply opened since the handle's record was read is left alone. */
+async function updateTurn(ctx: BridgeContext, loaded: LoadedTask, n: number, update: (turn: TaskTurn) => void | Promise<void>): Promise<void> {
+  await withTaskLock(ctx.paths, loaded.record.short_id, async () => {
+    const record = await readTaskRecord(loaded.dir);
+    const turn = currentTurn(record);
+    if (turn.n !== n) return;
+    await update(turn);
+    record.turn = turn;
+    await writeTaskRecord(loaded.dir, record);
+  });
+}
+
 export async function getTaskState(ctx: BridgeContext, handle: string): Promise<GetTaskResult> {
   const loaded = await loadHandle(ctx, handle);
   const { record } = loaded;
@@ -149,8 +161,12 @@ export async function getTaskState(ctx: BridgeContext, handle: string): Promise<
 
   if (task.status === 'running' && !turn.seen_running) {
     turn.seen_running = true;
-    record.turn = turn;
-    await withTaskLock(ctx.paths, record.short_id, () => writeTaskRecord(loaded.dir, record));
+    // Only saves a later call a step, so a busy lock must not fail tasks/get.
+    await updateTurn(ctx, loaded, turn.n, (current) => {
+      current.seen_running = true;
+    }).catch((error: unknown) => {
+      if (!(error instanceof LockTimeoutError)) throw error;
+    });
   }
   const statusMessage = `${task.status} for ${Math.round(elapsed / 1000)} s`;
   if (isActive(task) || !trustsTerminal(task, turn.seen_running, elapsed)) return working(statusMessage);
@@ -160,27 +176,33 @@ export async function getTaskState(ctx: BridgeContext, handle: string): Promise<
   try {
     result = await syncTask(ctx, loaded, { task, fetchEvents: true });
   } catch (error) {
+    // Another sync of this task is still running; it has the answer soon.
+    if (error instanceof LockTimeoutError) return working(statusMessage);
     if (error instanceof BridgeError) return failed(error.message);
     throw transient(error);
   }
+  // The sync reads the record again: a reply that opened a turn during this call is synced instead, and is still running.
+  if (result.status === 'running') return working(statusMessage);
   return { resultType: 'complete', ...mcpTask(handle, turn, 'completed', nowIso, elapsed), result: toolResultOf(await digestTask(result)) };
 }
 
 /** Stops the Manus task when it is still working, and marks the turn so later `tasks/get` calls report `cancelled`. */
 export async function cancelTask(ctx: BridgeContext, handle: string): Promise<void> {
   const loaded = await loadHandle(ctx, handle);
-  const { record } = loaded;
-  const turn = currentTurn(record);
+  const taskId = loaded.record.task_id!;
+  const turn = currentTurn(loaded.record);
   if (turn.cancelled_at) return;
-  try {
-    const { task } = await ctx.client.taskDetail(record.task_id!);
-    if (isActive(task)) await ctx.client.taskStop(record.task_id!);
-  } catch (error) {
-    if (!(error instanceof ManusApiError) || error.status !== 404) throw transient(error);
-  }
-  turn.cancelled_at = localIsoString(new Date(clock(ctx)));
-  record.turn = turn;
-  await withTaskLock(ctx.paths, record.short_id, () => writeTaskRecord(loaded.dir, record));
+  // task.stop runs under the lock, so a busy lock fails before anything reaches Manus.
+  await updateTurn(ctx, loaded, turn.n, async (current) => {
+    if (current.cancelled_at) return;
+    try {
+      const { task } = await ctx.client.taskDetail(taskId);
+      if (isActive(task)) await ctx.client.taskStop(taskId);
+    } catch (error) {
+      if (!(error instanceof ManusApiError) || error.status !== 404) throw transient(error);
+    }
+    current.cancelled_at = localIsoString(new Date(clock(ctx)));
+  });
 }
 
 const taskParams = z.object({ taskId: z.string().min(1) });

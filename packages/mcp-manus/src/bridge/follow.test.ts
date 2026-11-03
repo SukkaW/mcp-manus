@@ -6,12 +6,12 @@ import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
 import { wait } from 'foxts/wait';
 import { ManusClient } from 'manus-api';
-import { FakeManus, fakeTimers } from '../../test/fake-manus';
+import { DEFAULT_ENVELOPE, FakeManus, fakeTimers } from '../../test/fake-manus';
 import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
 import { TASK_FILES } from '../records/layout';
 import type { TaskRecord } from '../records/task-record';
-import { createDelegation } from './delegate';
+import { createDelegation, replyToTask } from './delegate';
 import type { BridgeContext } from './delegate';
 import { followerOf, followTask } from './follow';
 
@@ -95,5 +95,54 @@ describe('bridge/follow', () => {
     const done = JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.record), 'utf8')) as TaskRecord;
     expect(done.status).toEqual('completed');
     expect(done.follower).toEqual(null);
+  });
+
+  it('hands a reply sent while it follows to a new follower instead of settling it with the old outcome', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running', 'running', 'stopped'];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const timers = fakeTimers();
+    const ctx: BridgeContext = {
+      config: defaultConfig(),
+      paths: resolvePaths({ MANUS_MCP_ROOT: root }),
+      client: new ManusClient({ getApiKey: () => 'test-key', fetch: fake.fetch }),
+      env: {},
+      clientName: 'claude',
+      clientVersion: null,
+      clientLabel: 'Claude',
+      follow: followTask,
+      timers: {
+        now: timers.now,
+        async sleep(ms, signal) {
+          await gate;
+          return timers.sleep(ms, signal);
+        }
+      }
+    };
+
+    const result = await createDelegation(ctx, { prompt: 'Turn one', target: 'sandbox' }, { waitSeconds: 0 });
+    const first = followerOf(result.task_id);
+    await wait(50);
+    await replyToTask(ctx, { task_id: result.task_id, message: 'Turn two' }, { waitSeconds: 0 });
+    // The first follower's next poll sees turn 1's stop, which the API still reports right after the reply.
+    fake.finishWith(result.task_id, { ...DEFAULT_ENVELOPE, summary: 'Turn two.' });
+    fake.script(result.task_id, ['stopped', 'running', 'stopped'], 2);
+    release();
+    await first;
+
+    const second = followerOf(result.task_id);
+    expect(second).not.toEqual(undefined);
+    await second;
+    const done = JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.record), 'utf8')) as TaskRecord;
+    expect(done.status).toEqual('completed');
+    expect(done.turn?.n).toEqual(2);
+    expect(done.follower).toEqual(null);
+    const stored = JSON.parse(await readFile(path.join(result.task_dir, TASK_FILES.result), 'utf8')) as { summary: string };
+    expect(stored.summary).toInclude('Turn two.');
+    // The stale stop, the fresh read that saw turn 2 running, then the second follower's one poll.
+    expect(fake.state(result.task_id).detailCalls).toEqual(3);
   });
 });

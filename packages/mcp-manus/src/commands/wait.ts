@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { wait } from 'foxts/wait';
-import { digestTask, waitForTasks } from '../bridge/delegate';
+import { waitForTasks } from '../bridge/delegate';
+import type { BridgeContext } from '../bridge/delegate';
 import { STALE_TERMINAL_GRACE_MS } from '../bridge/poll';
 import { bridgeResultSchema, digestOf } from '../bridge/result';
 import type { TaskDigest } from '../bridge/result';
@@ -81,6 +82,7 @@ export async function runWait(taskIds: readonly string[], options: WaitOptions, 
   const deadline = options.timeoutSeconds === undefined ? Infinity : now() + options.timeoutSeconds * 1000;
   const rows = new Map<string, TaskDigest>();
   let pending = [...taskIds];
+  let ctx: BridgeContext | undefined;
   for (;;) {
     // eslint-disable-next-line no-await-in-loop -- one read per task per second
     const records = await Promise.all(pending.map(async (taskId) => [taskId, await readTaskRecord(dirs.get(taskId)!)] as const));
@@ -96,14 +98,13 @@ export async function runWait(taskIds: readonly string[], options: WaitOptions, 
     }
     if (unfollowed.length > 0) {
       console.error(`No mcp-manus server is following ${unfollowed.join(', ')}; polling the Manus API instead.`);
-      // eslint-disable-next-line no-await-in-loop -- runs once, then the loop ends
-      const ctx = await createContextFactory(env)({ name: 'mcp-manus' });
+      // eslint-disable-next-line no-await-in-loop -- created on the first fallback only
+      ctx ??= await createContextFactory(env)({ name: 'mcp-manus' });
       const remaining = deadline === Infinity ? FALLBACK_WAIT_SECONDS : Math.max(0, Math.ceil((deadline - now()) / 1000));
+      // waitForTasks syncs the records; a task whose turn a reply replaced comes back running before the deadline, so the next round reads them again.
       // eslint-disable-next-line no-await-in-loop -- see above
-      const results = await waitForTasks(ctx, pending, options.mode, { waitSeconds: remaining });
-      // eslint-disable-next-line no-await-in-loop -- see above
-      await Promise.all(results.map(async (result) => rows.set(result.task_id, await digestTask(result))));
-      break;
+      await waitForTasks(ctx, pending, options.mode, { waitSeconds: remaining });
+      continue;
     }
     // eslint-disable-next-line no-await-in-loop -- polling the record file
     await sleep(Math.min(POLL_MS, deadline - now()));

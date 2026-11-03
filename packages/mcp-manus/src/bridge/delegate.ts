@@ -3,7 +3,7 @@ import path from 'node:path';
 import { extractErrorMessage } from 'foxts/extract-error-message';
 import { appendArrayInPlace } from 'foxts/append-array-in-place';
 import { finalAssistantMessage, ManusApiError, outputAttachments, parseAgentProfile, pendingWaiting, structuredOutput } from 'manus-api';
-import type { CreateTaskRequest, ListMessagesResponse, ManusClient, Message, Task, TaskEvent } from 'manus-api';
+import type { CreateTaskRequest, ListMessagesResponse, ManusClient, Message, ParsedAgentProfile, Task, TaskEvent } from 'manus-api';
 import { resolveAgentProfile } from '../agent-profile';
 import { resolveDeviceId } from '../config/config';
 import { BridgeError } from '../errors';
@@ -14,8 +14,8 @@ import { localIsoString, TASK_FILES } from '../records/layout';
 import type { ClientName } from '../records/layout';
 import { renderReport, renderTranscript } from '../records/render';
 import {
-  appendIndex, createTaskDirectory, currentTurn, findTaskDir, localWorkingDirectory, mergeNewEvents, newTaskRecord, readRawEvents, readTaskRecord,
-  withTaskLock, writeTaskOutputs, writeTaskRecord
+  appendIndex, createTaskDirectory, currentTurn, findTaskDir, localWorkingDirectory, LockTimeoutError, mergeNewEvents, newTaskRecord, readRawEvents, readTaskRecord,
+  withSyncLock, withTaskLock, writeTaskOutputs, writeTaskRecord
 } from '../records/task-record';
 import type { TaskRecord, TaskTurn } from '../records/task-record';
 import { appendAudit } from '../records/audit';
@@ -24,13 +24,13 @@ import type { Logger } from '../records/logs';
 import type { ExecFile } from '../credentials/exec';
 import { findRulesFiles, mergeAttachments, resolveAttachments, uploadAttachments, withFileParts, withLocalPaths } from './attachments';
 import type { ResolvedAttachment } from './attachments';
-import { autoDownload, downloadArtifacts, localPathOf, safeFileName } from './downloads';
-import type { DownloadRequest } from './downloads';
+import { autoDownload, downloadArtifacts, localPathOf, removeAddedOutputs, safeFileName } from './downloads';
+import type { DownloadOutcome, DownloadRequest } from './downloads';
 import { buildEnvelopeSchema, MAX_RESULT_SCHEMA_DEPTH, parseEnvelope, schemaDepth } from './envelope';
 import type { Envelope } from './envelope';
 import type { ConfirmInput, DelegateInput, DownloadInput, ReplyInput } from './params';
 import { isActive, STALE_TERMINAL_GRACE_MS, trustsTerminal, waitForTask } from './poll';
-import type { WaitForTaskOptions } from './poll';
+import type { WaitForTaskOptions, WaitOutcome } from './poll';
 import { capResult, digestOf, nextHint } from './result';
 import type { BridgeResult, Pending, TaskDigest } from './result';
 import { classifyWaiting, deriveStatus, latestErrorText } from './status';
@@ -227,8 +227,8 @@ function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: 
 
   const turn = currentTurn(record);
   const turnElapsedMs = clock(ctx) - Date.parse(turn.started_at);
-  // Right after sendMessage `task.detail` still shows the previous turn's stopped (P0 T11); a sync without the wait loop sees it too.
-  const status = turn.n > 1 && task.status === 'stopped' && !trustsTerminal(task, turn.seen_running, turnElapsedMs)
+  // Right after sendMessage `task.detail` still shows the previous turn's stopped (P0 T11), and after confirmAction its waiting; a sync without the wait loop sees them too.
+  const status = turn.n > 1 && !isActive(task) && !trustsTerminal(task, turn.seen_running, turnElapsedMs)
     ? 'running'
     : deriveStatus(task, events, envelope, turnElapsedMs);
   const actual = parseAgentProfile(task.agent_profile);
@@ -289,55 +289,137 @@ interface SyncOptions {
   full?: boolean,
   extraNotes?: string[],
   /** `manus_download`: fetch these artifacts instead of the automatic set. */
-  download?: DownloadRequest
+  download?: DownloadRequest,
+  /** The follower is done with the task. */
+  clearFollower?: boolean,
+  /** How long to wait for another holder of the task lock. */
+  lockWaitMs?: number
 }
 
 /** Refreshes the record from the API and writes the report files once the task is no longer running (design D14.6). */
 export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: SyncOptions): Promise<BridgeResult> {
-  const { dir, record } = loaded;
-  const taskId = record.task_id;
-  if (!taskId) throw new BridgeError(`Task record ${record.short_id} has no task_id (status ${record.status}).`);
+  const { dir } = loaded;
+  const taskId = loaded.record.task_id;
+  if (!taskId) throw new BridgeError(`Task record ${loaded.record.short_id} has no task_id (status ${loaded.record.status}).`);
 
-  return withTaskLock(ctx.paths, record.short_id, async () => {
-    const task = options.task ?? (await ctx.client.taskDetail(taskId)).task;
-    if (task.status === 'running' || options.settled === true) currentTurn(record).seen_running = true;
-    const events = options.fetchEvents || !isActive(task)
-      ? await mergeNewEvents(dir, await fetchAllEvents(ctx.client, taskId))
-      : await readRawEvents(dir);
+  // The API reads and downloads run under the sync lock only; the task lock is taken just for the write, so replies are not held up.
+  return withSyncLock(ctx.paths, loaded.record.short_id, async () => {
+    for (;;) {
+      // Other calls may have written the record since `loaded` was read: a newer sync, or a reply that opened a turn.
+      // eslint-disable-next-line no-await-in-loop -- runs again only when a reply opened a turn during this sync
+      const snapshot = await readTaskRecord(dir);
+      // What the caller read belongs to the turn it watched; a turn opened meanwhile is read afresh.
+      const sameTurn = currentTurn(snapshot).n === currentTurn(loaded.record).n;
+      // A sync that ran since the caller loaded the record may have written a newer read than the caller's.
+      const reuse = sameTurn && !syncedSince(loaded.record, snapshot);
+      // eslint-disable-next-line no-await-in-loop -- see above
+      const task = (reuse ? options.task : undefined) ?? (await ctx.client.taskDetail(taskId)).task;
+      // eslint-disable-next-line no-await-in-loop -- see above
+      const fetched = options.fetchEvents || !isActive(task) ? await fetchAllEvents(ctx.client, taskId) : undefined;
+      let downloaded: DownloadOutcome | undefined;
+      if (options.download) {
+        // eslint-disable-next-line no-await-in-loop -- see above
+        downloaded = await downloadArtifacts(ctx.client, dir, snapshot, fetched ?? await readRawEvents(dir), options.download);
+      } else if (!isActive(task) && snapshot.target === 'sandbox') {
+        // eslint-disable-next-line no-await-in-loop -- see above
+        downloaded = await autoDownload(ctx.client, dir, snapshot, fetched ?? await readRawEvents(dir), ctx.config.limits.auto_download_max_mb);
+      }
 
-    const notes = options.extraNotes ? [...options.extraNotes] : [];
-    if (options.download) {
-      const fetched = await downloadArtifacts(ctx.client, dir, record, events, options.download);
-      record.outputs = fetched.outputs;
-      appendArrayInPlace(notes, fetched.notes);
-    } else if (!isActive(task) && record.target === 'sandbox') {
-      const fetched = await autoDownload(ctx.client, dir, record, events, ctx.config.limits.auto_download_max_mb);
-      record.outputs = fetched.outputs;
-      appendArrayInPlace(notes, fetched.notes);
+      let result: BridgeResult | undefined;
+      try {
+        // eslint-disable-next-line no-await-in-loop -- see above
+        result = await withTaskLock(ctx.paths, snapshot.short_id, () => writeSync(ctx, loaded, snapshot, { task, fetched, downloaded, sameTurn }, options), options.lockWaitMs);
+      } catch (error) {
+        // eslint-disable-next-line no-await-in-loop -- runs once, before the error leaves
+        if (downloaded) await removeAddedOutputs(dir, snapshot.outputs, downloaded.outputs);
+        throw error;
+      }
+      if (result) return result;
     }
+  }, options.lockWaitMs);
+}
 
-    const built = buildResult(ctx, dir, record, task, events, options.full === true);
-    // `complete` shares this array.
-    appendArrayInPlace(built.result.notes, notes);
+/** `last_synced_at` has whole seconds, so the other fields a sync rewrites are compared too. */
+function syncedSince(before: TaskRecord, after: TaskRecord): boolean {
+  return after.last_synced_at !== before.last_synced_at || after.status !== before.status || after.event_cursor !== before.event_cursor || after.credits !== before.credits;
+}
 
-    // Before task.json, so `mcp-manus wait` never sees a settled status next to the previous round's result.json.
-    if (built.result.status !== 'running') {
-      await writeTaskOutputs(dir, {
-        report: renderReport(record, built.result, built.finalText),
-        result: `${JSON.stringify(built.complete, null, 2)}\n`,
-        transcript: renderTranscript(record, events)
-      });
+/** Results of `syncOrPeek` that wrote nothing: their round's result.json does not exist yet. */
+const peeked = new WeakSet<BridgeResult>();
+
+/**
+ * A sync that another sync keeps waiting answers from a read-only look instead of failing: Manus may already
+ * have acted (a task created, a message sent), and in manus_wait the other tasks' results ride on it.
+ */
+async function syncOrPeek(ctx: BridgeContext, loaded: LoadedTask, options: SyncOptions): Promise<BridgeResult> {
+  try {
+    return await syncTask(ctx, loaded, options);
+  } catch (error) {
+    if (!(error instanceof LockTimeoutError)) throw error;
+  }
+  const record = await readTaskRecord(loaded.dir);
+  const taskId = record.task_id!;
+  const { task } = await ctx.client.taskDetail(taskId);
+  const built = buildResult(ctx, loaded.dir, record, task, await fetchAllEvents(ctx.client, taskId), false);
+  built.result.notes.push('Another mcp-manus call is syncing this task, so result.json and the downloaded files are not written yet; wait with manus_wait or `mcp-manus wait <task_id>` for the full result.');
+  peeked.add(built.result);
+  return built.result;
+}
+
+interface SyncReads {
+  task: Task,
+  /** `task.listMessages`, when the sync pulled it. */
+  fetched: TaskEvent[] | undefined,
+  downloaded: DownloadOutcome | undefined,
+  sameTurn: boolean
+}
+
+/** The locked half of `syncTask`; undefined when a reply opened a turn after `snapshot` was read, so the reads belong to the previous one. */
+async function writeSync(ctx: BridgeContext, loaded: LoadedTask, snapshot: TaskRecord, reads: SyncReads, options: SyncOptions): Promise<BridgeResult | undefined> {
+  const { dir } = loaded;
+  const record = await readTaskRecord(dir);
+  if (currentTurn(record).n !== currentTurn(snapshot).n) {
+    // The files are on disk either way; listing them keeps the next pass from fetching them again.
+    if (reads.downloaded) {
+      record.outputs = reads.downloaded.outputs;
+      await writeTaskRecord(dir, record);
     }
+    return undefined;
+  }
+  loaded.record = record;
+  const { task } = reads;
+  if (task.status === 'running' || (reads.sameTurn && options.settled === true)) currentTurn(record).seen_running = true;
+  if (options.clearFollower) record.follower = null;
+  const events = reads.fetched ? await mergeNewEvents(dir, reads.fetched) : await readRawEvents(dir);
 
-    record.status = built.result.status;
-    record.agent_profile.actual = built.result.agent_profile;
-    record.effort.actual = built.result.effort;
-    record.credits = built.result.credits;
-    record.last_synced_at = localIsoString(new Date());
-    record.event_cursor = events.at(-1)?.id ?? record.event_cursor;
-    await writeTaskRecord(dir, record);
-    return built.result;
-  });
+  const notes = options.extraNotes ? [...options.extraNotes] : [];
+  if (reads.downloaded) {
+    // Only syncs write outputs, and they run one at a time.
+    record.outputs = reads.downloaded.outputs;
+    appendArrayInPlace(notes, reads.downloaded.notes);
+  }
+
+  const built = buildResult(ctx, dir, record, task, events, options.full === true);
+  // `complete` shares this array.
+  appendArrayInPlace(built.result.notes, notes);
+
+  // Before task.json, so `mcp-manus wait` never sees a settled status next to the previous round's result.json.
+  if (built.result.status !== 'running') {
+    await writeTaskOutputs(dir, {
+      report: renderReport(record, built.result, built.finalText),
+      result: `${JSON.stringify(built.complete, null, 2)}\n`,
+      transcript: renderTranscript(record, events)
+    });
+  }
+
+  record.status = built.result.status;
+  record.agent_profile.actual = built.result.agent_profile;
+  record.effort.actual = built.result.effort;
+  record.credits = built.result.credits;
+  record.last_synced_at = localIsoString(new Date());
+  record.event_cursor = events.at(-1)?.id ?? record.event_cursor;
+  await writeTaskRecord(dir, record);
+  return built.result;
 }
 
 interface WaitAndSyncOptions extends WaitControls {
@@ -346,10 +428,9 @@ interface WaitAndSyncOptions extends WaitControls {
 
 async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: WaitAndSyncOptions): Promise<BridgeResult> {
   const taskId = loaded.record.task_id!;
-  let task: Task | undefined;
-  let settled = false;
+  let sync: SyncOptions = { fetchEvents: false };
   if (options.waitSeconds > 0) {
-    const outcome = await waitForTask({
+    sync = outcomeSync(await waitForTask({
       ...ctx.timers,
       client: ctx.client,
       taskId,
@@ -360,11 +441,9 @@ async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: Wait
       onProgress: options.onProgress
         ? (current, elapsedMs) => options.onProgress!(`${current?.status ?? 'starting'} for ${Math.round(elapsedMs / 1000)} s`)
         : undefined
-    });
-    task = outcome.task;
-    settled = outcome.settled;
+    }));
   }
-  const result = await syncTask(ctx, loaded, { task, fetchEvents: false, settled });
+  const result = await syncOrPeek(ctx, loaded, sync);
   if (result.status === 'running') ctx.follow?.(ctx, loaded);
   return result;
 }
@@ -483,7 +562,10 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
 
 export async function digestTask(result: BridgeResult): Promise<TaskDigest> {
   const record = await readTaskRecord(result.task_dir);
-  return digestOf(result, record.title, record.output_schema);
+  const digest = digestOf(result, record.title, record.output_schema);
+  // result.json still holds an earlier round, or nothing.
+  if (peeked.has(result)) digest.result_path = null;
+  return digest;
 }
 
 export async function digestTasks(results: readonly BridgeResult[]): Promise<{ settled: string[], results: TaskDigest[] }> {
@@ -512,6 +594,19 @@ export async function downloadTask(ctx: BridgeContext, input: DownloadInput): Pr
   return result;
 }
 
+/** A wait's last read is reused only when the wait settled on it; after an abort or the deadline it may predate a newer sync. */
+export function outcomeSync(outcome: WaitOutcome): SyncOptions {
+  return outcome.settled ? { task: outcome.task, fetchEvents: true, settled: true } : { fetchEvents: false };
+}
+
+/** A turn sent within the grace period and not seen running yet may still show the previous turn's status (P0 T11), counted from the turn start. */
+export function staleTurnWait(record: TaskRecord, now: number): Pick<WaitForTaskOptions, 'requireRunningFirst' | 'startedAt'> {
+  const turn = currentTurn(record);
+  const turnStart = Date.parse(turn.started_at);
+  const unconfirmed = turn.n > 1 && !turn.seen_running && now - turnStart < STALE_TERMINAL_GRACE_MS;
+  return { requireRunningFirst: unconfirmed, startedAt: unconfirmed ? turnStart : undefined };
+}
+
 export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[], mode: 'any' | 'all', controls: WaitControls): Promise<BridgeResult[]> {
   const loaded = await Promise.all(taskIds.map((taskId) => loadTask(ctx, taskId)));
   const stopOthers = new AbortController();
@@ -521,14 +616,12 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
 
   try {
     const outcomes = await Promise.all(loaded.map(async (entry) => {
-      const turn = currentTurn(entry.record);
       const outcome = await waitForTask({
         ...ctx.timers,
         client: ctx.client,
         taskId: entry.record.task_id!,
         deadline,
-        // A later turn sent within the grace period and not seen running yet may still show the previous turn's stop (P0 T11).
-        requireRunningFirst: turn.n > 1 && !turn.seen_running && clock(ctx) - Date.parse(turn.started_at) < STALE_TERMINAL_GRACE_MS,
+        ...staleTurnWait(entry.record, clock(ctx)),
         confirmWaiting: () => waitingConfirmed(ctx, entry.record.task_id!),
         signal: stopOthers.signal,
         onProgress: controls.onProgress
@@ -538,7 +631,7 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
       if (mode === 'any' && outcome.settled) stopOthers.abort();
       return outcome;
     }));
-    const results = await Promise.all(loaded.map((entry, i) => syncTask(ctx, entry, { task: outcomes[i].task, fetchEvents: outcomes[i].settled, settled: outcomes[i].settled })));
+    const results = await Promise.all(loaded.map((entry, i) => syncOrPeek(ctx, entry, outcomeSync(outcomes[i]))));
     for (let i = 0, len = results.length; i < len; i++) {
       if (results[i].status === 'running') ctx.follow?.(ctx, loaded[i]);
     }
@@ -548,33 +641,60 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
   }
 }
 
+/**
+ * Sends the turn's message and opens the turn under the task lock: a lock timeout fails before anything reaches
+ * Manus, and the turn lands on the record on disk, which a sync may have written since `loaded` was read.
+ * `send` returns false when Manus started no turn; `apply` sets this call's own changes on the record.
+ */
+async function openTurn(ctx: BridgeContext, loaded: LoadedTask, send: () => Promise<boolean>, apply?: (record: TaskRecord) => void): Promise<boolean> {
+  return withTaskLock(ctx.paths, loaded.record.short_id, async () => {
+    if (!(await send())) return false;
+    const record = await readTaskRecord(loaded.dir);
+    apply?.(record);
+    record.status = 'running';
+    record.turn = newTurn(ctx, currentTurn(record).n + 1);
+    await writeTaskRecord(loaded.dir, record);
+    loaded.record = record;
+    return true;
+  });
+}
+
 export async function startReply(ctx: BridgeContext, input: ReplyInput): Promise<StartedTurn> {
   const loaded = await loadTask(ctx, input.task_id);
   const { record } = loaded;
   const files = await resolveAttachments(input.attachments ?? []);
 
   let agentProfile: string | undefined;
+  let requested: ParsedAgentProfile | undefined;
   if (input.agent_profile !== undefined || input.effort !== undefined) {
     try {
       agentProfile = resolveAgentProfile(input, { agent_profile: record.agent_profile.requested, effort: record.effort.requested ?? undefined });
     } catch (error) {
       throw new BridgeError(extractErrorMessage(error, false) ?? 'invalid agent_profile', { cause: error });
     }
-    const requested = parseAgentProfile(agentProfile)!;
-    record.agent_profile.requested = requested.agent_profile;
-    record.effort.requested = requested.effort ?? null;
+    requested = parseAgentProfile(agentProfile)!;
   }
 
-  await ctx.client.taskSendMessage({
-    task_id: input.task_id,
-    message: { content: await attachFiles(ctx, record.target, input.message, files, record) },
-    agent_profile: agentProfile,
-    structured_output_schema: buildEnvelopeSchema(record.output_schema ?? undefined)
+  // Uploads run before the lock is taken; only the entries they add are recorded.
+  const attachedBefore = record.attachments.length;
+  const content = await attachFiles(ctx, record.target, input.message, files, record);
+  const added = record.attachments.slice(attachedBefore);
+  await openTurn(ctx, loaded, async () => {
+    await ctx.client.taskSendMessage({
+      task_id: input.task_id,
+      message: { content },
+      agent_profile: agentProfile,
+      structured_output_schema: buildEnvelopeSchema(record.output_schema ?? undefined)
+    });
+    return true;
+  }, (current) => {
+    appendArrayInPlace(current.attachments, added);
+    if (requested) {
+      current.agent_profile.requested = requested.agent_profile;
+      current.effort.requested = requested.effort ?? null;
+    }
   });
-  record.status = 'running';
-  record.turn = newTurn(ctx, currentTurn(record).n + 1);
-  await writeTaskRecord(loaded.dir, record);
-  await audit(ctx, 'task.sendMessage', record);
+  await audit(ctx, 'task.sendMessage', loaded.record);
 
   return { loaded };
 }
@@ -587,25 +707,25 @@ export async function replyToTask(ctx: BridgeContext, input: ReplyInput, control
 export async function startConfirm(ctx: BridgeContext, input: ConfirmInput): Promise<StartedTurn> {
   const loaded = await loadTask(ctx, input.task_id);
 
-  if (input.decision === 'approve') {
-    const response = await ctx.client.taskConfirmAction({ task_id: input.task_id, event_id: input.event_id, input: input.input });
-    if (response.confirmed === false) {
-      const settled = await syncTask(ctx, loaded, {
-        fetchEvents: true,
-        extraNotes: ['Manus did not consume the confirmation input; the action is still pending. Check pending.input_schema and try again, or reject.']
-      });
-      return { loaded, settled };
+  const opened = await openTurn(ctx, loaded, async () => {
+    if (input.decision === 'approve') {
+      const response = await ctx.client.taskConfirmAction({ task_id: input.task_id, event_id: input.event_id, input: input.input });
+      return response.confirmed !== false;
     }
-  } else {
     await ctx.client.taskSendMessage({
       task_id: input.task_id,
       message: { content: SKIP_ACTION_MESSAGE },
       structured_output_schema: buildEnvelopeSchema(loaded.record.output_schema ?? undefined)
     });
+    return true;
+  });
+  if (!opened) {
+    const settled = await syncTask(ctx, loaded, {
+      fetchEvents: true,
+      extraNotes: ['Manus did not consume the confirmation input; the action is still pending. Check pending.input_schema and try again, or reject.']
+    });
+    return { loaded, settled };
   }
-  loaded.record.status = 'running';
-  loaded.record.turn = newTurn(ctx, currentTurn(loaded.record).n + 1);
-  await writeTaskRecord(loaded.dir, loaded.record);
   await audit(ctx, input.decision === 'approve' ? 'task.confirmAction' : 'task.sendMessage', loaded.record);
 
   return { loaded };
@@ -642,8 +762,11 @@ export async function deleteTask(ctx: BridgeContext, taskId: string): Promise<De
     alreadyGone = true;
   }
   await withTaskLock(ctx.paths, loaded.record.short_id, async () => {
-    loaded.record.deleted_at = localIsoString(new Date(clock(ctx)));
-    await writeTaskRecord(loaded.dir, loaded.record);
+    // Another call may have written the record during task.delete.
+    const record = await readTaskRecord(loaded.dir);
+    record.deleted_at = localIsoString(new Date(clock(ctx)));
+    await writeTaskRecord(loaded.dir, record);
+    loaded.record = record;
   });
   await audit(ctx, 'task.delete', loaded.record);
   return { task_id: taskId, deleted: true, already_gone: alreadyGone, task_dir: loaded.dir };

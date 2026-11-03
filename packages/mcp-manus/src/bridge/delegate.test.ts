@@ -1,4 +1,5 @@
 import { execFile as execFileCb } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -6,13 +7,15 @@ import process from 'node:process';
 import { promisify } from 'node:util';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
+import { wait } from 'foxts/wait';
 import { ManusClient } from 'manus-api';
-import { DEFAULT_ENVELOPE, FakeManus, fakeTimers } from '../../test/fake-manus';
+import { DEFAULT_ENVELOPE, FAKE_STORAGE, FakeManus, fakeTimers } from '../../test/fake-manus';
 import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
-import { BridgeError, createDelegation, digestTask, digestTasks, downloadTask, getTask, replyToTask, SKIP_ACTION_MESSAGE, stopTask, confirmTask, waitForTasks } from './delegate';
+import { BridgeError, createDelegation, deleteTask, digestTask, digestTasks, downloadTask, getTask, replyToTask, SKIP_ACTION_MESSAGE, startReply, stopTask, confirmTask, waitForTasks } from './delegate';
 import type { BridgeContext } from './delegate';
-import { TASK_FILES } from '../records/layout';
+import { locksDir, TASK_FILES } from '../records/layout';
+import { currentTurn, readTaskRecord } from '../records/task-record';
 
 const DEVICE_ID = '8106ee70-0000-0000-0000-000000000000';
 const execFile = promisify(execFileCb);
@@ -399,12 +402,335 @@ describe('bridge/delegate', () => {
     const ctx = createContext(root, fake);
     const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
     await replyToTask(ctx, { task_id: first.task_id, message: 'Second turn' }, { waitSeconds: 0 });
-    const state = fake.tasks.get(first.task_id)!;
-    state.statusScript = ['stopped', 'stopped', 'running', 'stopped'];
-    state.detailCalls = 0;
+    fake.finishWith(first.task_id, { ...DEFAULT_ENVELOPE, summary: 'Turn two.' });
+    fake.script(first.task_id, ['stopped', 'stopped', 'running', 'stopped'], 3);
 
     const [result] = await waitForTasks(ctx, [first.task_id], 'any', { waitSeconds: 600 });
     expect(result.status).toEqual('completed');
-    expect(state.detailCalls).toEqual(4);
+    expect(result.summary).toInclude('Turn two.');
+    expect(fake.state(first.task_id).detailCalls).toEqual(4);
+  });
+
+  it('counts the stale grace from the turn start, not from the start of a late wait', async () => {
+    const fake = new FakeManus();
+    const timers = fakeTimers();
+    const ctx = { ...createContext(root, fake), timers };
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    await replyToTask(ctx, { task_id: first.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+    fake.finishWith(first.task_id, { ...DEFAULT_ENVELOPE, summary: 'Turn two.' });
+    // The first read is the stale stop; the turn then finished without ever being seen running.
+    fake.script(first.task_id, ['stopped'], 1);
+    timers.advance(80000);
+
+    const [result] = await waitForTasks(ctx, [first.task_id], 'any', { waitSeconds: 600 });
+    expect(result.status).toEqual('completed');
+    expect(result.summary).toInclude('Turn two.');
+    expect(fake.state(first.task_id).detailCalls).toEqual(2);
+  });
+
+  it('syncs a fresh read, not the last poll, when the wait ends without settling', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running', 'running', 'stopped'];
+    const ctx = createContext(root, fake);
+    const result = await createDelegation(ctx, { prompt: 'Short wait', target: 'sandbox' }, { waitSeconds: 1 });
+    // Two polls inside the second, then the read at sync time finds the task done.
+    expect(result.status).toEqual('completed');
+    expect(fake.state(result.task_id).detailCalls).toEqual(3);
+  });
+
+  it('sends a reply under the task lock and keeps what another reply wrote while it uploaded', async () => {
+    const fake = new FakeManus();
+    const paths = resolvePaths({ MANUS_MCP_ROOT: root });
+    const fileA = path.join(root, 'reply-a.txt');
+    const fileB = path.join(root, 'reply-b.txt');
+    await writeFile(fileA, 'a');
+    await writeFile(fileB, 'b');
+    let lockFile = '';
+    const lockedSends: boolean[] = [];
+    let onUpload: (() => Promise<void>) | undefined;
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        async fetch(input, init) {
+          const { pathname } = new URL(input instanceof Request ? input.url : String(input));
+          if (pathname === '/v2/task.sendMessage') lockedSends.push(existsSync(lockFile));
+          if (onUpload && pathname === '/v2/file.upload') {
+            const run = onUpload;
+            onUpload = undefined;
+            await run();
+          }
+          return fake.fetch(input, init);
+        }
+      })
+    };
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    lockFile = path.join(locksDir(paths), `${(await readTaskRecord(first.task_dir)).short_id}.lock`);
+    // Reply B runs to the end while reply A uploads its file, before A takes the lock.
+    onUpload = async () => {
+      await replyToTask(ctx, { task_id: first.task_id, message: 'Reply B', attachments: [fileB] }, { waitSeconds: 0 });
+    };
+
+    await replyToTask(ctx, { task_id: first.task_id, message: 'Reply A', attachments: [fileA] }, { waitSeconds: 0 });
+    expect(lockedSends).toEqual([true, true]);
+    const record = await readTaskRecord(first.task_dir);
+    expect(currentTurn(record).n).toEqual(3);
+    expect(record.attachments.map((attachment) => path.basename(attachment.path))).toEqual(['reply-b.txt', 'reply-a.txt']);
+  });
+
+  it('downloads artifacts without holding the task lock', async () => {
+    const fake = new FakeManus();
+    const paths = resolvePaths({ MANUS_MCP_ROOT: root });
+    let lockFile = '';
+    const lockedDownloads: boolean[] = [];
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        fetch(input, init) {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          if (url.origin === FAKE_STORAGE && url.pathname.startsWith('/artifacts/')) lockedDownloads.push(existsSync(lockFile));
+          return fake.fetch(input, init);
+        }
+      })
+    };
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('report.md', '# Report')] };
+    const started = await createDelegation(ctx, { prompt: 'Make a report', target: 'sandbox' }, { waitSeconds: 0 });
+    lockFile = path.join(locksDir(paths), `${(await readTaskRecord(started.task_dir)).short_id}.lock`);
+
+    const result = await getTask(ctx, started.task_id, 'summary');
+    expect(result.status).toEqual('completed');
+    expect(result.artifacts[0].local_path).toEqual(path.join(started.task_dir, 'outputs', 'report.md'));
+    expect(lockedDownloads).toEqual([false]);
+  });
+
+  it('runs one sync at a time, so concurrent syncs download an artifact once', async () => {
+    const fake = new FakeManus();
+    let downloads = 0;
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        async fetch(input, init) {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          if (url.origin === FAKE_STORAGE && url.pathname.startsWith('/artifacts/')) {
+            downloads++;
+            // Slow enough for a second sync to reach its own download if nothing held it back.
+            await wait(100);
+          }
+          return fake.fetch(input, init);
+        }
+      })
+    };
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('report.md', '# Report')] };
+    const started = await createDelegation(ctx, { prompt: 'Make a report', target: 'sandbox' }, { waitSeconds: 0 });
+
+    const synced = await Promise.all([getTask(ctx, started.task_id, 'summary'), getTask(ctx, started.task_id, 'summary')]);
+    expect(synced.map((result) => result.status)).toEqual(['completed', 'completed']);
+    expect(downloads).toEqual(1);
+    const record = await readTaskRecord(started.task_dir);
+    expect(record.outputs?.files.map((file) => file.local_path)).toEqual([path.join('outputs', 'report.md')]);
+    expect(record.outputs?.skipped).toEqual([]);
+  });
+
+  it('lists the files of a pass that a reply cut short, so the next pass does not fetch them again', async () => {
+    const fake = new FakeManus();
+    let downloads = 0;
+    let onDownload: (() => Promise<void>) | undefined;
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        async fetch(input, init) {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          if (url.origin === FAKE_STORAGE && url.pathname.startsWith('/artifacts/')) {
+            downloads++;
+            if (onDownload) {
+              const run = onDownload;
+              onDownload = undefined;
+              await run();
+            }
+          }
+          return fake.fetch(input, init);
+        }
+      })
+    };
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('report.md', '# Report')] };
+    const started = await createDelegation(ctx, { prompt: 'Make a report', target: 'sandbox' }, { waitSeconds: 0 });
+    // A reply opens turn 2 while the sync downloads turn 1's artifact.
+    onDownload = async () => {
+      await startReply(ctx, { task_id: started.task_id, message: 'Second turn' });
+    };
+
+    expect((await getTask(ctx, started.task_id, 'summary')).status).toEqual('running');
+    expect(downloads).toEqual(1);
+    const record = await readTaskRecord(started.task_dir);
+    expect(record.outputs?.files.map((file) => file.local_path)).toEqual([path.join('outputs', 'report.md')]);
+  });
+
+  it('reads the task again when another sync wrote since the caller read it', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running', 'stopped', 'running'];
+    let onDetail: (() => Promise<void>) | undefined;
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        async fetch(input, init) {
+          const isDetail = new URL(input instanceof Request ? input.url : String(input)).pathname === '/v2/task.detail';
+          const response = await fake.fetch(input, init);
+          if (isDetail && onDetail) {
+            const run = onDetail;
+            onDetail = undefined;
+            await run();
+          }
+          return response;
+        }
+      })
+    };
+    const started = await createDelegation(ctx, { prompt: 'Waits for input', target: 'sandbox' }, { waitSeconds: 0 });
+    // The wait reads `stopped`; before it syncs, another sync reads the task running again and writes that.
+    onDetail = async () => {
+      await getTask(ctx, started.task_id, 'summary');
+    };
+
+    const [result] = await waitForTasks(ctx, [started.task_id], 'any', { waitSeconds: 600 });
+    expect(result.status).toEqual('running');
+  });
+
+  it('writes concurrent syncs in the order they read the task', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running', 'running', 'stopped'];
+    let slowMessages = true;
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        async fetch(input, init) {
+          if (slowMessages && new URL(input instanceof Request ? input.url : String(input)).pathname === '/v2/task.listMessages') {
+            slowMessages = false;
+            await wait(100);
+          }
+          return fake.fetch(input, init);
+        }
+      })
+    };
+    const started = await createDelegation(ctx, { prompt: 'Long job', target: 'sandbox' }, { waitSeconds: 0 });
+
+    // The first sync reads `running` and is slow to fetch the events; the second reads `stopped`.
+    await Promise.all([getTask(ctx, started.task_id, 'summary'), getTask(ctx, started.task_id, 'summary')]);
+    expect((await readTaskRecord(started.task_dir)).status).toEqual('completed');
+  });
+
+  it('syncs again for a turn a reply opened while the sync read the API', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running', 'running'];
+    let onMessages: (() => Promise<void>) | undefined;
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        async fetch(input, init) {
+          if (onMessages && new URL(input instanceof Request ? input.url : String(input)).pathname === '/v2/task.listMessages') {
+            const run = onMessages;
+            onMessages = undefined;
+            await run();
+          }
+          return fake.fetch(input, init);
+        }
+      })
+    };
+    const started = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 0 });
+    // The sync reads turn 1 running; a reply opens turn 2 before the sync writes. The reply's own sync would wait for this one.
+    onMessages = async () => {
+      await startReply(ctx, { task_id: started.task_id, message: 'Second turn' });
+      fake.script(started.task_id, ['stopped']);
+    };
+
+    expect((await getTask(ctx, started.task_id, 'summary')).status).toEqual('running');
+    const turn = currentTurn(await readTaskRecord(started.task_dir));
+    expect(turn.n).toEqual(2);
+    expect(turn.seen_running).toEqual(false);
+  });
+
+  it('keeps a turn a reply opened while task.delete ran', async () => {
+    const fake = new FakeManus();
+    let onDelete: (() => Promise<void>) | undefined;
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        async fetch(input, init) {
+          if (onDelete && new URL(input instanceof Request ? input.url : String(input)).pathname === '/v2/task.delete') {
+            const run = onDelete;
+            onDelete = undefined;
+            await run();
+          }
+          return fake.fetch(input, init);
+        }
+      })
+    };
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    onDelete = async () => {
+      await replyToTask(ctx, { task_id: first.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+    };
+
+    await deleteTask(ctx, first.task_id);
+    const record = await readTaskRecord(first.task_dir);
+    expect(currentTurn(record).n).toEqual(2);
+    expect(record.deleted_at).not.toEqual(null);
+  });
+
+  it('does not settle a turn opened during the wait with the outcome of the turn it watched', async () => {
+    const fake = new FakeManus();
+    let onDetail: (() => Promise<void>) | undefined;
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      client: new ManusClient({
+        getApiKey: () => 'test-key',
+        async fetch(input, init) {
+          if (onDetail && new URL(new Request(input, init).url).pathname === '/v2/task.detail') {
+            const run = onDetail;
+            onDetail = undefined;
+            await run();
+          }
+          return fake.fetch(input, init);
+        }
+      })
+    };
+    const started = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 0 });
+    // A reply lands while waitForTasks makes its first poll of turn 1, which then reads turn 1's stop.
+    onDetail = async () => {
+      await replyToTask(ctx, { task_id: started.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+      fake.script(started.task_id, ['stopped']);
+    };
+
+    const [result] = await waitForTasks(ctx, [started.task_id], 'any', { waitSeconds: 600 });
+    expect(result.status).toEqual('running');
+    const record = JSON.parse(await readFile(path.join(started.task_dir, TASK_FILES.record), 'utf8')) as { turn: { n: number, seen_running: boolean } };
+    expect(record.turn.n).toEqual(2);
+    expect(record.turn.seen_running).toEqual(false);
+    // The watched turn's read, then a fresh read for turn 2.
+    expect(fake.state(started.task_id).detailCalls).toEqual(2);
+  });
+
+  it('reports a zero-wait confirm as running and follows it while task.detail still shows the previous waiting', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running', 'waiting'];
+    let follows = 0;
+    const ctx: BridgeContext = {
+      ...createContext(root, fake),
+      follow() {
+        follows++;
+      }
+    };
+    const started = await createDelegation(ctx, { prompt: 'Email it', target: 'sandbox' }, { waitSeconds: 0 });
+    fake.pushEvents(started.task_id, fake.event('status_update', { status_update: { agent_status: 'waiting', status_detail: { waiting_for_event_type: 'gmailSendAction', waiting_for_event_id: 'evt-confirm' } } }));
+    expect((await getTask(ctx, started.task_id, 'summary')).status).toEqual('needs_confirmation');
+    follows = 0;
+
+    const confirmed = await confirmTask(ctx, { task_id: started.task_id, event_id: 'evt-confirm', decision: 'approve', input: { accept: true } }, { waitSeconds: 0 });
+    expect(confirmed.status).toEqual('running');
+    expect(follows).toEqual(1);
   });
 });
