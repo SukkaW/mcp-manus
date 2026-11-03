@@ -4,12 +4,13 @@ import path from 'node:path';
 import process from 'node:process';
 import { wait } from 'foxts/wait';
 import { digestTask, waitForTasks } from '../bridge/delegate';
+import { STALE_TERMINAL_GRACE_MS } from '../bridge/poll';
 import { bridgeResultSchema, digestOf } from '../bridge/result';
 import type { TaskDigest } from '../bridge/result';
 import { resolvePaths } from '../config/paths';
 import { createContextFactory } from '../mcp/context';
 import { TASK_FILES } from '../records/layout';
-import { findTaskDir, processAlive, readTaskRecord } from '../records/task-record';
+import { currentTurn, findTaskDir, processAlive, readTaskRecord } from '../records/task-record';
 import type { TaskRecord } from '../records/task-record';
 
 const POLL_MS = 1000;
@@ -29,9 +30,17 @@ export function followerAlive(record: TaskRecord): boolean {
 
 const settled = (status: string): boolean => status !== 'running' && status !== 'creating';
 
+/** A server without the stale-turn guard may have recorded the previous turn's status when it synced right after a reply (P0 T11). */
+function recordSettled(record: TaskRecord): boolean {
+  if (!settled(record.status)) return false;
+  const turn = currentTurn(record);
+  return turn.n === 1 || turn.seen_running || Date.parse(record.last_synced_at ?? turn.started_at) - Date.parse(turn.started_at) >= STALE_TERMINAL_GRACE_MS;
+}
+
 /** The digest of the round's `result.json`, which the follower writes before it marks task.json settled. */
 async function digestFromDisk(dir: string, record: TaskRecord): Promise<TaskDigest> {
-  if (settled(record.status)) {
+  const trusted = recordSettled(record);
+  if (trusted) {
     // Records synced by an older version hold the bare structured output instead.
     const stored = bridgeResultSchema.safeParse(JSON.parse(await readFile(path.join(dir, TASK_FILES.result), 'utf8').catch(() => 'null')));
     if (stored.success) return digestOf(stored.data, record.title, record.output_schema);
@@ -39,7 +48,7 @@ async function digestFromDisk(dir: string, record: TaskRecord): Promise<TaskDige
   return {
     task_id: record.task_id!,
     title: record.title,
-    status: record.status === 'creating' ? 'running' : (record.status === 'create_failed' ? 'failed' : record.status),
+    status: !trusted || record.status === 'creating' ? 'running' : (record.status === 'create_failed' ? 'failed' : record.status),
     task_url: record.task_url,
     summary: '',
     pending: null,
@@ -83,7 +92,7 @@ export async function runWait(taskIds: readonly string[], options: WaitOptions, 
     const unfollowed: string[] = [];
     for (let i = 0, len = records.length; i < len; i++) {
       const [taskId, record] = records[i];
-      if (!settled(record.status) && !followerAlive(record)) unfollowed.push(taskId);
+      if (!recordSettled(record) && !followerAlive(record)) unfollowed.push(taskId);
     }
     if (unfollowed.length > 0) {
       console.error(`No mcp-manus server is following ${unfollowed.join(', ')}; polling the Manus API instead.`);

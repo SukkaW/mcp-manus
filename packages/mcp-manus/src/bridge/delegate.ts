@@ -29,7 +29,7 @@ import type { DownloadRequest } from './downloads';
 import { buildEnvelopeSchema, MAX_RESULT_SCHEMA_DEPTH, parseEnvelope, schemaDepth } from './envelope';
 import type { Envelope } from './envelope';
 import type { ConfirmInput, DelegateInput, DownloadInput, ReplyInput } from './params';
-import { isActive, trustsTerminal, waitForTask } from './poll';
+import { isActive, STALE_TERMINAL_GRACE_MS, trustsTerminal, waitForTask } from './poll';
 import type { WaitForTaskOptions } from './poll';
 import { capResult, digestOf, nextHint } from './result';
 import type { BridgeResult, Pending, TaskDigest } from './result';
@@ -521,12 +521,14 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
 
   try {
     const outcomes = await Promise.all(loaded.map(async (entry) => {
+      const turn = currentTurn(entry.record);
       const outcome = await waitForTask({
         ...ctx.timers,
         client: ctx.client,
         taskId: entry.record.task_id!,
         deadline,
-        requireRunningFirst: false,
+        // A later turn sent within the grace period and not seen running yet may still show the previous turn's stop (P0 T11).
+        requireRunningFirst: turn.n > 1 && !turn.seen_running && clock(ctx) - Date.parse(turn.started_at) < STALE_TERMINAL_GRACE_MS,
         confirmWaiting: () => waitingConfirmed(ctx, entry.record.task_id!),
         signal: stopOthers.signal,
         onProgress: controls.onProgress
@@ -536,7 +538,7 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
       if (mode === 'any' && outcome.settled) stopOthers.abort();
       return outcome;
     }));
-    const results = await Promise.all(loaded.map((entry, i) => syncTask(ctx, entry, { task: outcomes[i].task, fetchEvents: outcomes[i].settled })));
+    const results = await Promise.all(loaded.map((entry, i) => syncTask(ctx, entry, { task: outcomes[i].task, fetchEvents: outcomes[i].settled, settled: outcomes[i].settled })));
     for (let i = 0, len = results.length; i < len; i++) {
       if (results[i].status === 'running') ctx.follow?.(ctx, loaded[i]);
     }

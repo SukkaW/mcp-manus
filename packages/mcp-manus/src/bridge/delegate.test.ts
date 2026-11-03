@@ -393,4 +393,18 @@ describe('bridge/delegate', () => {
     expect(reply.status).toEqual('running');
     expect((await getTask(ctx, first.task_id, 'summary')).status).toEqual('running');
   });
+
+  it('waits past the previous stop when waiting on a reply that was not seen running yet', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    await replyToTask(ctx, { task_id: first.task_id, message: 'Second turn' }, { waitSeconds: 0 });
+    const state = fake.tasks.get(first.task_id)!;
+    state.statusScript = ['stopped', 'stopped', 'running', 'stopped'];
+    state.detailCalls = 0;
+
+    const [result] = await waitForTasks(ctx, [first.task_id], 'any', { waitSeconds: 600 });
+    expect(result.status).toEqual('completed');
+    expect(state.detailCalls).toEqual(4);
+  });
 });

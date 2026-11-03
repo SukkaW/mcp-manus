@@ -97,6 +97,25 @@ describe('commands/wait', () => {
     });
   });
 
+  it('does not trust a terminal status recorded before the new turn was seen running', async () => {
+    const dir = await runningTask('task-stale-0000000000', { pid: process.pid, started_at: '' });
+    const record = await readTaskRecord(dir);
+    record.status = 'completed';
+    record.turn = { n: 2, started_at: '2026-11-03T15:20:58+08:00', seen_running: false, cancelled_at: null };
+    record.last_synced_at = '2026-11-03T15:21:00+08:00';
+    await writeTaskRecord(dir, record);
+    // Long after the grace period: the record was still written right after the reply.
+    let now = Date.parse('2026-11-03T16:00:00+08:00');
+    const sleep = (ms: number): Promise<void> => {
+      now += ms;
+      return Promise.resolve();
+    };
+    output.length = 0;
+    const code = await runWait(['task-stale-0000000000'], { mode: 'all', timeoutSeconds: 3 }, env, () => now, sleep);
+    expect(code).toEqual(1);
+    expect((JSON.parse(output.join('\n')) as { results: Array<{ status: string }> }).results[0].status).toEqual('running');
+  });
+
   it('gives up at the timeout with exit 1 and reports the task as still running', async () => {
     await runningTask('task-slow-00000000000', { pid: process.pid, started_at: '' });
     let now = 0;
