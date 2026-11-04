@@ -53,17 +53,20 @@ describe('commands/wait', () => {
     return dir;
   }
 
-  it('tells a live follower from a dead one', async () => {
-    const record = newTaskRecord({ short_id: 'x', title: 't', client: { name: 'cli', version: null }, created_at: '', target: 'sandbox', working_directory: null, isolation: 'shared', agent_profile: { requested: 'standard', actual: null }, effort: { requested: null, actual: null }, output_schema: null });
+  it('tells a live follower of the current turn from a dead or leftover one', async () => {
+    const record = newTaskRecord({ short_id: 'x', title: 't', client: { name: 'cli', version: null }, created_at: '2026-11-03T15:00:00+08:00', target: 'sandbox', working_directory: null, isolation: 'shared', agent_profile: { requested: 'standard', actual: null }, effort: { requested: null, actual: null }, output_schema: null });
     expect(followerAlive(record)).toEqual(false);
-    record.follower = { pid: process.pid, started_at: '' };
+    record.follower = { pid: process.pid, started_at: '2026-11-03T15:00:01+08:00' };
     expect(followerAlive(record)).toEqual(true);
-    record.follower = { pid: await exitedPid(), started_at: '' };
+    record.follower = { pid: await exitedPid(), started_at: '2026-11-03T15:00:01+08:00' };
+    expect(followerAlive(record)).toEqual(false);
+    // A live server whose follower ended before this turn opened.
+    record.follower = { pid: process.pid, started_at: '2026-11-03T14:59:59+08:00' };
     expect(followerAlive(record)).toEqual(false);
   });
 
   it('watches the record while the follower is alive and returns once the task has settled', async () => {
-    const dir = await runningTask('task-watch-0000000000', { pid: process.pid, started_at: '' });
+    const dir = await runningTask('task-watch-0000000000', { pid: process.pid, started_at: '2026-10-30T12:00:00+08:00' });
     let polls = 0;
     const sleep = async (): Promise<void> => {
       polls++;
@@ -102,7 +105,7 @@ describe('commands/wait', () => {
   });
 
   it('does not trust a terminal status recorded before the new turn was seen running', async () => {
-    const dir = await runningTask('task-stale-0000000000', { pid: process.pid, started_at: '' });
+    const dir = await runningTask('task-stale-0000000000', { pid: process.pid, started_at: '2026-11-03T15:21:00+08:00' });
     const record = await readTaskRecord(dir);
     record.status = 'completed';
     record.turn = { n: 2, started_at: '2026-11-03T15:20:58+08:00', seen_running: false, cancelled_at: null };
@@ -120,7 +123,7 @@ describe('commands/wait', () => {
     expect((JSON.parse(output.join('\n')) as { results: Array<{ status: string }> }).results[0].status).toEqual('running');
   });
 
-  it('polls the API for a stale record that no server follows', async () => {
+  it('polls the API for a stale record whose follower marker a live server left from an earlier turn', async () => {
     const fake = new FakeManus();
     const paths = resolvePaths(env);
     // The turn starts ten minutes ago on the real clock, which the CLI uses: past the grace, the fallback takes the API's stop at once.
@@ -133,6 +136,7 @@ describe('commands/wait', () => {
     const record = await readTaskRecord(first.task_dir);
     record.status = 'completed';
     record.last_synced_at = currentTurn(record).started_at;
+    record.follower = { pid: process.pid, started_at: '2026-01-01T00:00:00+08:00' };
     await writeTaskRecord(first.task_dir, record);
     await mkdir(path.dirname(paths.configFile), { recursive: true });
     await writeFile(paths.configFile, '{"version":1}');
@@ -185,7 +189,7 @@ describe('commands/wait', () => {
   });
 
   it('gives up at the timeout with exit 1 and reports the task as still running', async () => {
-    await runningTask('task-slow-00000000000', { pid: process.pid, started_at: '' });
+    await runningTask('task-slow-00000000000', { pid: process.pid, started_at: '2026-10-30T12:00:00+08:00' });
     let now = 0;
     const sleep = (ms: number): Promise<void> => {
       now += ms;

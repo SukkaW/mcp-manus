@@ -67,6 +67,9 @@ export interface WaitControls {
 export const SKIP_ACTION_MESSAGE = 'Skip this action and continue.';
 
 const STOP_WAIT_SECONDS = 30;
+/** MAX_WAIT_SECONDS leaves a minute under the Codex tool timeout; downloads after the wait get half of it, the writes and locks the rest. */
+const DOWNLOAD_GRACE_MS = 30000;
+const MAX_TIMER_MS = (2 ** 31) - 1;
 const LIST_PAGE_SIZE = 100;
 const FIRST_LINE = /^[^\n]*/;
 
@@ -293,7 +296,9 @@ interface SyncOptions {
   /** The follower is done with the task. */
   clearFollower?: boolean,
   /** How long to wait for another holder of the task lock. */
-  lockWaitMs?: number
+  lockWaitMs?: number,
+  /** Ends automatic downloads that would keep a tool call past its time. */
+  downloadSignal?: AbortSignal
 }
 
 /** Refreshes the record from the API and writes the report files once the task is no longer running (design D14.6). */
@@ -322,7 +327,7 @@ export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: 
         downloaded = await downloadArtifacts(ctx.client, dir, snapshot, fetched ?? await readRawEvents(dir), options.download);
       } else if (!isActive(task) && snapshot.target === 'sandbox') {
         // eslint-disable-next-line no-await-in-loop -- see above
-        downloaded = await autoDownload(ctx.client, dir, snapshot, fetched ?? await readRawEvents(dir), ctx.config.limits.auto_download_max_mb);
+        downloaded = await autoDownload(ctx.client, dir, snapshot, fetched ?? await readRawEvents(dir), ctx.config.limits.auto_download_max_mb, options.downloadSignal);
       }
 
       let result: BridgeResult | undefined;
@@ -423,18 +428,27 @@ async function writeSync(ctx: BridgeContext, loaded: LoadedTask, snapshot: TaskR
 }
 
 interface WaitAndSyncOptions extends WaitControls {
-  requireRunningFirst: boolean
+  requireRunningFirst: boolean,
+  /** When the tool call began: uploads and sends before the wait count against `waitSeconds`. */
+  startedAt: number
+}
+
+/** Downloads may run `DOWNLOAD_GRACE_MS` past the wait's deadline. A CLI wait can exceed the timer limit, where a delay would fire at once. */
+function downloadSignal(ctx: BridgeContext, deadline: number): AbortSignal {
+  const left = deadline + DOWNLOAD_GRACE_MS - clock(ctx);
+  return left <= 0 ? AbortSignal.abort() : AbortSignal.timeout(Math.min(left, MAX_TIMER_MS));
 }
 
 async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: WaitAndSyncOptions): Promise<BridgeResult> {
   const taskId = loaded.record.task_id!;
+  const deadline = options.startedAt + options.waitSeconds * 1000;
   let sync: SyncOptions = { fetchEvents: false };
   if (options.waitSeconds > 0) {
     sync = outcomeSync(await waitForTask({
       ...ctx.timers,
       client: ctx.client,
       taskId,
-      deadline: clock(ctx) + options.waitSeconds * 1000,
+      deadline,
       requireRunningFirst: options.requireRunningFirst,
       confirmWaiting: () => waitingConfirmed(ctx, taskId),
       signal: options.signal,
@@ -443,7 +457,7 @@ async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: Wait
         : undefined
     }));
   }
-  const result = await syncOrPeek(ctx, loaded, sync);
+  const result = await syncOrPeek(ctx, loaded, { ...sync, downloadSignal: downloadSignal(ctx, deadline) });
   if (result.status === 'running') ctx.follow?.(ctx, loaded);
   return result;
 }
@@ -578,8 +592,9 @@ export async function digestTasks(results: readonly BridgeResult[]): Promise<{ s
 }
 
 export async function createDelegation(ctx: BridgeContext, input: DelegateInput, controls: WaitControls): Promise<BridgeResult> {
+  const startedAt = clock(ctx);
   const started = await startDelegation(ctx, input);
-  return waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: false });
+  return waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: false, startedAt });
 }
 
 export async function getTask(ctx: BridgeContext, taskId: string, detail: 'summary' | 'full'): Promise<BridgeResult> {
@@ -631,7 +646,7 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
       if (mode === 'any' && outcome.settled) stopOthers.abort();
       return outcome;
     }));
-    const results = await Promise.all(loaded.map((entry, i) => syncOrPeek(ctx, entry, outcomeSync(outcomes[i]))));
+    const results = await Promise.all(loaded.map((entry, i) => syncOrPeek(ctx, entry, { ...outcomeSync(outcomes[i]), downloadSignal: downloadSignal(ctx, deadline) })));
     for (let i = 0, len = results.length; i < len; i++) {
       if (results[i].status === 'running') ctx.follow?.(ctx, loaded[i]);
     }
@@ -700,8 +715,9 @@ export async function startReply(ctx: BridgeContext, input: ReplyInput): Promise
 }
 
 export async function replyToTask(ctx: BridgeContext, input: ReplyInput, controls: WaitControls): Promise<BridgeResult> {
+  const startedAt = clock(ctx);
   const started = await startReply(ctx, input);
-  return waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: true });
+  return waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: true, startedAt });
 }
 
 export async function startConfirm(ctx: BridgeContext, input: ConfirmInput): Promise<StartedTurn> {
@@ -732,15 +748,17 @@ export async function startConfirm(ctx: BridgeContext, input: ConfirmInput): Pro
 }
 
 export async function confirmTask(ctx: BridgeContext, input: ConfirmInput, controls: WaitControls): Promise<BridgeResult> {
+  const startedAt = clock(ctx);
   const started = await startConfirm(ctx, input);
-  return started.settled ?? waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: true });
+  return started.settled ?? waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: true, startedAt });
 }
 
 export async function stopTask(ctx: BridgeContext, taskId: string): Promise<BridgeResult> {
+  const startedAt = clock(ctx);
   const loaded = await loadTask(ctx, taskId);
   await ctx.client.taskStop(taskId);
   await audit(ctx, 'task.stop', loaded.record);
-  return waitAndSync(ctx, loaded, { waitSeconds: STOP_WAIT_SECONDS, requireRunningFirst: false });
+  return waitAndSync(ctx, loaded, { waitSeconds: STOP_WAIT_SECONDS, requireRunningFirst: false, startedAt });
 }
 
 export interface DeleteOutcome {

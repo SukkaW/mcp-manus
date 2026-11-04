@@ -62,7 +62,7 @@ describe('commands/install', () => {
       ['codex', 'mcp', 'add', 'manus', '--env', 'MANUS_MCP_ROOT=/custom root', '--', 'node', '/abs/dist/bin.js', 'mcp']
     ]);
     expect(await readFile(configFile, 'utf8')).toEqual(`# mine\n[mcp_servers.other]\ncommand = "x"\n\n[mcp_servers.manus]\ntool_timeout_sec = ${CODEX_TOOL_TIMEOUT_SEC}\ncommand = "node"\nargs = ["/abs/dist/bin.js", "mcp"]\n\n[mcp_servers.manus.env]\nMANUS_MCP_ROOT = "/custom root"\n`);
-    expect(await ensureCodexTimeout(configFile)).toEqual('present');
+    expect(await ensureCodexTimeout(configFile)).toEqual(CODEX_TOOL_TIMEOUT_SEC);
 
     const claudeSkill = await readFile(path.join(homedir, '.claude', 'skills', 'manus-delegate', 'SKILL.md'), 'utf8');
     const codexSkill = await readFile(path.join(homedir, '.agents', 'skills', 'manus-delegate', 'SKILL.md'), 'utf8');
@@ -70,27 +70,35 @@ describe('commands/install', () => {
     expect(codexSkill).toEqual(claudeSkill);
   });
 
-  it('re-adds an existing Claude Code entry, keeps a Codex timeout the user set, and passes no env for the default root', async () => {
+  it('re-adds an existing Claude Code entry, keeps a Codex timeout the user set with a warning when it is lower, and passes no env for the default root', async () => {
     const homedir = await home();
     const configFile = path.join(homedir, '.codex', 'config.toml');
     const calls: string[][] = [];
     let claudeAdds = 0;
+    let timeout = '120 # mine';
     const execFile: ExecFile = async (file, args) => {
       calls.push([file, ...args]);
       if (file === 'claude' && args[1] === 'add' && claudeAdds++ === 0) throw failure('exit 1', { stderr: 'MCP server manus already exists in user config\n' });
-      if (file === 'codex' && args[1] === 'add') await writeFile(configFile, `${CODEX_TABLE}tool_timeout_sec = 120\n`);
+      if (file === 'codex' && args[1] === 'add') await writeFile(configFile, `${CODEX_TABLE}tool_timeout_sec = ${timeout}\n`);
       return { stdout: '', stderr: '' };
     };
 
     const steps = await install(deps(homedir, execFile));
-    expect(steps.map((step) => step.level)).toEqual(['ok', 'ok', 'ok']);
+    expect(steps.map((step) => step.level)).toEqual(['ok', 'warn', 'ok']);
     expect(calls.slice(0, 3)).toEqual([
       ['claude', 'mcp', 'add', '--scope', 'user', 'manus', '--', 'node', '/abs/dist/bin.js', 'mcp'],
       ['claude', 'mcp', 'remove', '-s', 'user', 'manus'],
       ['claude', 'mcp', 'add', '--scope', 'user', 'manus', '--', 'node', '/abs/dist/bin.js', 'mcp']
     ]);
-    expect(await readFile(configFile, 'utf8')).toEqual(`${CODEX_TABLE}tool_timeout_sec = 120\n`);
-    expect(steps[1].detail).toInclude('already set');
+    expect(await readFile(configFile, 'utf8')).toEqual(`${CODEX_TABLE}tool_timeout_sec = 120 # mine\n`);
+    expect(steps[1].detail).toInclude(`tool_timeout_sec = 120 is kept, but Codex may stop a Manus call that waits longer. Set it to ${CODEX_TOOL_TIMEOUT_SEC}.`);
+
+    await writeFile(configFile, `${CODEX_TABLE}tool_timeout_sec = 1_200\n`);
+    expect(await ensureCodexTimeout(configFile)).toEqual(1200);
+    timeout = '"long"';
+    const unreadable = await install(deps(homedir, execFile));
+    expect(unreadable[1].level).toEqual('warn');
+    expect(unreadable[1].detail).toInclude('could not be read');
   });
 
   it('skips a host whose CLI is missing and fails on other errors', async () => {

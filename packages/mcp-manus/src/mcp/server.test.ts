@@ -155,6 +155,10 @@ describe('mcp/server', () => {
     const schema = await client.callTool({ name: 'manus_wait', arguments: { task_ids: [], wait_seconds: 0 } });
     expect(schema.isError).toEqual(true);
 
+    const tooLong = await client.callTool({ name: 'manus_delegate', arguments: { prompt: 'x', target: 'sandbox', wait_seconds: 841 } });
+    expect(tooLong.isError).toEqual(true);
+    expect((tooLong.content as Array<{ text: string }>)[0].text).toInclude('wait_seconds');
+
     const local = await client.callTool({ name: 'manus_delegate', arguments: { prompt: 'x', target: 'local', wait_seconds: 0 } });
     expect(local.isError).toEqual(true);
     expect((local.content as Array<{ text: string }>)[0].text).toInclude('No device_id');

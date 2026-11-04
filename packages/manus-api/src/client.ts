@@ -232,8 +232,8 @@ export class ManusClient {
   }
 
   /** GET a presigned artifact URL (signed for 48 hours), with no API key; the caller streams the body. */
-  async downloadFromUrl(url: string): Promise<Response> {
-    const res = await this.transfer(url, { method: 'GET' });
+  async downloadFromUrl(url: string, signal?: AbortSignal): Promise<Response> {
+    const res = await this.transfer(url, { method: 'GET' }, signal);
     if (!res.ok) {
       await res.body?.cancel();
       throw new ManusApiError(`Download failed with HTTP ${res.status}`, { status: res.status, code: `http_${res.status}` });
@@ -241,9 +241,10 @@ export class ManusClient {
     return res;
   }
 
-  private async transfer(url: string, init: { method: 'PUT' | 'GET', body?: Blob }): Promise<Response> {
+  private async transfer(url: string, init: { method: 'PUT' | 'GET', body?: Blob }, signal?: AbortSignal): Promise<Response> {
+    const timeout = AbortSignal.timeout(this.transferTimeoutMs);
     try {
-      return await this.fetch(url, { ...init, signal: AbortSignal.timeout(this.transferTimeoutMs) });
+      return await this.fetch(url, { ...init, signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
     } catch (error) {
       throw new ManusApiError(extractErrorMessage(error) ?? 'transfer failed', { status: 0, code: 'network', cause: error });
     }

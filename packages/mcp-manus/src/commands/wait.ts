@@ -24,9 +24,14 @@ export interface WaitOptions {
   timeoutSeconds: number | undefined
 }
 
-/** True while the MCP server process named in the record is alive. */
+/**
+ * True while the MCP server named in the record follows the current turn. A marker older than the turn
+ * may outlive its follower in a server that is still running, and trusting it would wait on a record nobody writes.
+ */
 export function followerAlive(record: TaskRecord): boolean {
-  return record.follower !== null && processAlive(record.follower.pid);
+  return record.follower !== null
+    && Date.parse(record.follower.started_at) >= Date.parse(currentTurn(record).started_at)
+    && processAlive(record.follower.pid);
 }
 
 const settled = (status: string): boolean => status !== 'running' && status !== 'creating';

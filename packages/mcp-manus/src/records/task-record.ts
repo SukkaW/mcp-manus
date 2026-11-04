@@ -44,7 +44,7 @@ export interface RecordedOutput {
 /** Artifacts fetched so far, so later syncs leave them alone (design D5). */
 export interface TaskOutputsRecord {
   files: RecordedOutput[],
-  skipped: Array<{ name: string, reason: string }>
+  skipped: Array<{ name: string, reason: string, file_uid: string | null }>
 }
 
 /** `task.json` (design D14.4). Paths inside the task directory are relative, external ones absolute. */

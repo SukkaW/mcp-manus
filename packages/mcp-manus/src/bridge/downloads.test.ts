@@ -8,8 +8,8 @@ import type { TaskAttachment, TaskEvent } from 'manus-api';
 import { FakeManus } from '../../test/fake-manus';
 import { BridgeError } from '../errors';
 import { newTaskRecord } from '../records/task-record';
-import type { TaskRecord } from '../records/task-record';
-import { autoDownload, downloadArtifacts, localPathOf, safeFileName } from './downloads';
+import type { TaskOutputsRecord, TaskRecord } from '../records/task-record';
+import { autoDownload, downloadArtifacts, localPathOf, removeAddedOutputs, safeFileName } from './downloads';
 
 const MB = 1024 * 1024;
 
@@ -69,7 +69,7 @@ describe('bridge/downloads', () => {
 
     const first = await autoDownload(client, dir, current, finalMessage([small, big]), 1);
     expect(first.outputs.files).toEqual([{ name: 'small.txt', local_path: 'outputs/small.txt', bytes: 5, file_uid: small.file_uid! }]);
-    expect(first.outputs.skipped).toEqual([{ name: 'big.bin', reason: 'over the 1 MB auto-download budget' }]);
+    expect(first.outputs.skipped).toEqual([{ name: 'big.bin', reason: 'over the 1 MB auto-download budget', file_uid: big.file_uid! }]);
     expect(first.notes).toEqual(['big.bin was not downloaded (over the 1 MB auto-download budget); fetch it with manus_download.']);
     expect(await readFile(path.join(dir, 'outputs', 'small.txt'), 'utf8')).toEqual('hello');
     expect(await readdir(path.join(dir, 'outputs'))).toEqual(['small.txt']);
@@ -80,6 +80,77 @@ describe('bridge/downloads', () => {
     expect(second.outputs).toEqual(first.outputs);
     expect(second.notes).toEqual([]);
     expect(fake.requests.filter((request) => request.pathname.startsWith('/artifacts/')).length).toEqual(fetches);
+  });
+
+  it('fetches a later turn\'s file with a reused name and maps each file_uid to its own copy', async () => {
+    const dir = await taskDir();
+    const current = record();
+    const turn1 = fake.artifact('report.md', 'one');
+    const turn2 = fake.artifact('report.md', 'two');
+    current.outputs = (await autoDownload(client, dir, current, finalMessage([turn1]), 100)).outputs;
+
+    const { outputs } = await autoDownload(client, dir, current, finalMessage([turn2]), 100);
+    expect(outputs.files.map((file) => file.local_path)).toEqual(['outputs/report.md', 'outputs/report-2.md']);
+    expect(await readFile(path.join(dir, 'outputs', 'report-2.md'), 'utf8')).toEqual('two');
+    expect(localPathOf(dir, outputs, turn1, 'report.md')).toEqual(path.join(dir, 'outputs', 'report.md'));
+    expect(localPathOf(dir, outputs, turn2, 'report.md')).toEqual(path.join(dir, 'outputs', 'report-2.md'));
+  });
+
+  it('retries a skipped artifact recorded without a file_uid, and leaves out what the signal cut off', async () => {
+    const dir = await taskDir();
+    const current = record();
+    const big = fake.artifact('big.bin', 'now small');
+    current.outputs = { files: [], skipped: [{ name: 'big.bin', reason: 'over the 1 MB auto-download budget' } as TaskOutputsRecord['skipped'][number]] };
+
+    const retried = await autoDownload(client, dir, current, finalMessage([big]), 100);
+    expect(retried.outputs.files).toEqual([{ name: 'big.bin', local_path: 'outputs/big.bin', bytes: 9, file_uid: big.file_uid! }]);
+
+    const late = fake.artifact('late.txt', 'late');
+    const fetches = fake.requests.filter((request) => request.pathname.startsWith('/artifacts/')).length;
+    const cut = await autoDownload(client, dir, record(), finalMessage([late]), 100, AbortSignal.abort());
+    expect(cut.outputs).toEqual({ files: [], skipped: [] });
+    expect(cut.notes).toEqual(['late.txt was not downloaded within this call; manus_get downloads it.']);
+    expect(fake.requests.filter((request) => request.pathname.startsWith('/artifacts/')).length).toEqual(fetches);
+  });
+
+  it('stops a download cut off midway, keeps no partial file and records nothing', async () => {
+    const dir = await taskDir();
+    const stop = new AbortController();
+    let pulls = 0;
+    // A body that never ends: only the signal can finish this download.
+    const endless: Parameters<typeof autoDownload>[0] = {
+      downloadFromUrl: () => Promise.resolve(new Response(new ReadableStream({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(1024));
+          if (++pulls === 3) stop.abort();
+        }
+      })))
+    };
+    // A budget the body cannot reach, so the signal is what ends it.
+    const { outputs, notes } = await autoDownload(endless, dir, record(), finalMessage([fake.artifact('slow.bin', '')]), 1_000_000, stop.signal);
+    expect(outputs).toEqual({ files: [], skipped: [] });
+    expect(notes).toEqual(['slow.bin was not downloaded within this call; manus_get downloads it.']);
+    expect(await readdir(path.join(dir, 'outputs'))).toEqual([]);
+  });
+
+  it('returns new lists, so removeAddedOutputs deletes the files a pass added', async () => {
+    const dir = await taskDir();
+    const current = record();
+    const turn1 = fake.artifact('report.md', 'one');
+    current.outputs = (await autoDownload(client, dir, current, finalMessage([turn1]), 100)).outputs;
+
+    const { outputs } = await autoDownload(client, dir, current, finalMessage([fake.artifact('report.md', 'two')]), 100);
+    await removeAddedOutputs(dir, current.outputs, outputs);
+    expect(await readdir(path.join(dir, 'outputs'))).toEqual(['report.md']);
+  });
+
+  it('manus_download clears only the skipped entry of the file_uid it fetched', async () => {
+    const dir = await taskDir();
+    const current = record();
+    const report = fake.artifact('report.md', 'two');
+    current.outputs = { files: [], skipped: [{ name: 'report.md', reason: 'earlier turn', file_uid: 'uid-earlier' }, { name: 'report.md', reason: 'this turn', file_uid: report.file_uid! }] };
+    const { outputs } = await downloadArtifacts(client, dir, current, finalMessage([report]), { names: ['report.md'] });
+    expect(outputs.skipped).toEqual([{ name: 'report.md', reason: 'earlier turn', file_uid: 'uid-earlier' }]);
   });
 
   it('cuts off a body of unknown length past the budget and removes the partial file', async () => {

@@ -369,6 +369,77 @@ describe('bridge/delegate', () => {
     expect(downloaded.notes).toEqual([]);
   });
 
+  it('maps a later turn\'s artifact with a reused name to its own download', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('report.md', 'one')] };
+    const first = await createDelegation(ctx, { prompt: 'Report', target: 'sandbox' }, { waitSeconds: 600 });
+    await replyToTask(ctx, { task_id: first.task_id, message: 'Again' }, { waitSeconds: 0 });
+    fake.finishWith(first.task_id, DEFAULT_ENVELOPE, 'Done.', [fake.artifact('report.md', 'two')]);
+    fake.script(first.task_id, ['running', 'stopped'], 1);
+
+    const [second] = await waitForTasks(ctx, [first.task_id], 'any', { waitSeconds: 600 });
+    expect(second.artifacts[0].local_path).toEqual(path.join(first.task_dir, 'outputs', 'report-2.md'));
+    expect(await readFile(second.artifacts[0].local_path!, 'utf8')).toEqual('two');
+  });
+
+  it('counts the time spent before the wait, such as uploads, against wait_seconds', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running', 'running'];
+    const timers = fakeTimers();
+    const client = new ManusClient({
+      getApiKey: () => 'test-key',
+      fetch(input, init) {
+        if ((input instanceof Request ? input.url : String(input)).endsWith('/v2/task.create')) timers.advance(595000);
+        return fake.fetch(input, init);
+      }
+    });
+    const ctx = { ...createContext(root, fake), timers, client };
+    const result = await createDelegation(ctx, { prompt: 'Slow start', target: 'sandbox' }, { waitSeconds: 600 });
+    expect(result.status).toEqual('running');
+    expect(timers.sleeps.reduce((sum, ms) => sum + ms, 0)).toBeLessThanOrEqual(5000);
+  });
+
+  it('leaves artifacts to the next sync once the call is past its deadline and the download grace', async () => {
+    const fake = new FakeManus();
+    const timers = fakeTimers();
+    let jumpOn = '/v2/task.create';
+    const client = new ManusClient({
+      getApiKey: () => 'test-key',
+      fetch(input, init) {
+        if (new URL(input instanceof Request ? input.url : String(input)).pathname === jumpOn) {
+          jumpOn = '';
+          timers.advance(40000);
+        }
+        return fake.fetch(input, init);
+      }
+    });
+    const ctx = { ...createContext(root, fake), timers, client };
+    const late = 'report.md was not downloaded within this call; manus_get downloads it.';
+
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('report.md', 'one')] };
+    const created = await createDelegation(ctx, { prompt: 'Slow create', target: 'sandbox' }, { waitSeconds: 1 });
+    expect(created.status).toEqual('completed');
+    expect(created.artifacts[0].local_path).toEqual(null);
+    expect(created.notes).toInclude(late);
+
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('report.md', 'two')] };
+    const running = await createDelegation(ctx, { prompt: 'Slow wait', target: 'sandbox' }, { waitSeconds: 0 });
+    jumpOn = '/v2/task.detail';
+    const [waited] = await waitForTasks(ctx, [running.task_id], 'any', { waitSeconds: 1 });
+    expect(waited.status).toEqual('completed');
+    expect(waited.artifacts[0].local_path).toEqual(null);
+    expect(waited.notes).toInclude(late);
+  });
+
+  it('downloads after a CLI wait longer than the timer limit', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('report.md', '# Report')] };
+    const result = await createDelegation(ctx, { prompt: 'Long CLI wait', target: 'sandbox' }, { waitSeconds: 4_300_000 });
+    expect(result.artifacts[0].local_path).toEqual(path.join(result.task_dir, 'outputs', 'report.md'));
+  });
+
   it('caps the serialized result by shortening the summary', async () => {
     const fake = new FakeManus();
     fake.nextFinish = { envelope: { ...DEFAULT_ENVELOPE, summary: 'x'.repeat(5000) }, text: 'long' };

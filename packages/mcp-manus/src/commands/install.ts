@@ -16,6 +16,7 @@ export const MCP_SERVER_KEY = 'manus';
 export const CODEX_TOOL_TIMEOUT_SEC = 900;
 const CLI_TIMEOUT_MS = 60000;
 const TOOL_TIMEOUT_LINE = /^\s*tool_timeout_sec\s*=/;
+const TOML_COMMENT = /#.*$/;
 const SHIM_TARGET = /^# cmd-shim-target=(.+)$/m;
 
 export interface InstallDeps {
@@ -29,7 +30,7 @@ export interface InstallDeps {
 
 export interface InstallStep {
   name: string,
-  level: 'ok' | 'skip' | 'fail',
+  level: 'ok' | 'warn' | 'skip' | 'fail',
   detail: string
 }
 
@@ -99,7 +100,8 @@ async function registerClaude(deps: InstallDeps, command: readonly string[], env
     : { name, level: 'fail', detail: result.output.trim() };
 }
 
-type TimeoutOutcome = 'added' | 'present' | 'table-missing';
+/** A number is the value already set (NaN when it does not parse). */
+type TimeoutOutcome = 'added' | 'table-missing' | number;
 
 /**
  * Inserts `tool_timeout_sec` right after the `[mcp_servers.manus]` header (`codex mcp add` writes
@@ -110,7 +112,7 @@ export async function ensureCodexTimeout(configFile: string): Promise<TimeoutOut
   const header = lines.findIndex((line) => line.trim() === `[mcp_servers.${MCP_SERVER_KEY}]`);
   if (header === -1) return 'table-missing';
   for (let i = header + 1, len = lines.length; i < len && lines[i].trimStart()[0] !== '['; i++) {
-    if (TOOL_TIMEOUT_LINE.test(lines[i])) return 'present';
+    if (TOOL_TIMEOUT_LINE.test(lines[i])) return Number(lines[i].slice(lines[i].indexOf('=') + 1).replace(TOML_COMMENT, '').replaceAll('_', '').trim());
   }
   lines.splice(header + 1, 0, `tool_timeout_sec = ${CODEX_TOOL_TIMEOUT_SEC}`);
   await writeFile(configFile, lines.join('\n'));
@@ -131,7 +133,14 @@ async function registerCodex(deps: InstallDeps, command: readonly string[], envP
   if (timeout === 'table-missing') {
     return { name, level: 'fail', detail: `${detail}, but no [mcp_servers.${MCP_SERVER_KEY}] table was found there. Add tool_timeout_sec = ${CODEX_TOOL_TIMEOUT_SEC} to it yourself.` };
   }
-  return { name, level: 'ok', detail: `${detail}; tool_timeout_sec ${timeout === 'added' ? `= ${CODEX_TOOL_TIMEOUT_SEC} added` : 'already set'}` };
+  if (timeout === 'added') return { name, level: 'ok', detail: `${detail}; tool_timeout_sec = ${CODEX_TOOL_TIMEOUT_SEC} added` };
+  if (Number.isNaN(timeout)) {
+    return { name, level: 'warn', detail: `${detail}; the existing tool_timeout_sec could not be read and is kept. Set it to ${CODEX_TOOL_TIMEOUT_SEC}.` };
+  }
+  if (timeout < CODEX_TOOL_TIMEOUT_SEC) {
+    return { name, level: 'warn', detail: `${detail}; tool_timeout_sec = ${timeout} is kept, but Codex may stop a Manus call that waits longer. Set it to ${CODEX_TOOL_TIMEOUT_SEC}.` };
+  }
+  return { name, level: 'ok', detail: `${detail}; tool_timeout_sec already set` };
 }
 
 /** The same skill directory goes to both hosts (design D13: Claude Code `~/.claude/skills`, Codex `~/.agents/skills`). */

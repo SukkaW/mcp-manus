@@ -50,8 +50,8 @@ type DownloadClient = Pick<ManusClient, 'downloadFromUrl'>;
  * content length is checked first, an unknown one is cut off while streaming, and the partial
  * file is removed either way.
  */
-export async function downloadTo(client: DownloadClient, url: string, dest: string, maxBytes?: number): Promise<number> {
-  const res = await client.downloadFromUrl(url);
+export async function downloadTo(client: DownloadClient, url: string, dest: string, maxBytes?: number, signal?: AbortSignal): Promise<number> {
+  const res = await client.downloadFromUrl(url, signal);
   const header = res.headers.get('content-length');
   const length = header === null ? undefined : Number(header);
   if (maxBytes !== undefined && length !== undefined && Number.isFinite(length) && length > maxBytes) {
@@ -70,7 +70,7 @@ export async function downloadTo(client: DownloadClient, url: string, dest: stri
     }
   });
   try {
-    await pipeline(res.body, meter, createWriteStream(part, { flags: 'wx', mode: 0o600 }));
+    await pipeline(res.body, meter, createWriteStream(part, { flags: 'wx', mode: 0o600 }), { signal });
     await rename(part, dest);
   } catch (error) {
     await rm(part, { force: true });
@@ -84,7 +84,16 @@ export interface DownloadOutcome {
   notes: string[]
 }
 
-const emptyOutputs = (record: TaskRecord): TaskOutputsRecord => record.outputs ?? { files: [], skipped: [] };
+/** A copy: `removeAddedOutputs` compares it with the record's own lists. */
+const emptyOutputs = (record: TaskRecord): TaskOutputsRecord => ({ files: [...record.outputs?.files ?? []], skipped: [...record.outputs?.skipped ?? []] });
+
+/**
+ * A later turn may reuse a file name, so an attachment with a `file_uid` matches only that uid. Skipped entries
+ * recorded before uids were stored have none, so such an artifact is tried once more.
+ */
+function sameArtifact(entry: { name: string, file_uid: string | null }, uid: string | null, name: string): boolean {
+  return uid === null ? entry.name === name : entry.file_uid === uid;
+}
 
 /** Deletes the files a download pass added to `before`, for a pass whose record write never happened: unlisted, they would be fetched again under another name. */
 export async function removeAddedOutputs(dir: string, before: TaskOutputsRecord | null, after: TaskOutputsRecord): Promise<void> {
@@ -99,18 +108,14 @@ export async function removeAddedOutputs(dir: string, before: TaskOutputsRecord 
 /**
  * Downloads the final answer's attachments into `outputs/` under the per-task budget. Files
  * already fetched or skipped are left alone, so repeated syncs cost nothing (design D5, D14.6).
+ * Files cut off by `signal` are not recorded, so the next sync fetches them.
  */
-export async function autoDownload(client: DownloadClient, dir: string, record: TaskRecord, events: readonly TaskEvent[], maxMb: number): Promise<DownloadOutcome> {
+export async function autoDownload(client: DownloadClient, dir: string, record: TaskRecord, events: readonly TaskEvent[], maxMb: number, signal?: AbortSignal): Promise<DownloadOutcome> {
   const outputs = emptyOutputs(record);
   const notes: string[] = [];
-  const known = new Set<string>();
+  const known = [...outputs.files, ...outputs.skipped];
   let used = 0;
-  for (let i = 0, len = outputs.files.length; i < len; i++) {
-    known.add(outputs.files[i].file_uid ?? outputs.files[i].name);
-    known.add(outputs.files[i].name);
-    used += outputs.files[i].bytes;
-  }
-  for (let i = 0, len = outputs.skipped.length; i < len; i++) known.add(outputs.skipped[i].name);
+  for (let i = 0, len = outputs.files.length; i < len; i++) used += outputs.files[i].bytes;
 
   const budget = maxMb * BYTES_PER_MB;
   const outputsDir = path.join(dir, TASK_FILES.outputs);
@@ -118,9 +123,14 @@ export async function autoDownload(client: DownloadClient, dir: string, record: 
   for (let i = 0, len = attachments.length; i < len; i++) {
     const attachment = attachments[i];
     const name = safeFileName(attachment, i);
-    if (known.has(attachment.file_uid ?? name) || known.has(name)) continue;
+    const uid = attachment.file_uid ?? null;
+    if (known.some((entry) => sameArtifact(entry, uid, name))) continue;
     if (!attachment.url) {
-      outputs.skipped.push({ name, reason: 'the final message carries no download link' });
+      outputs.skipped.push({ name, reason: 'the final message carries no download link', file_uid: uid });
+      continue;
+    }
+    if (signal?.aborted) {
+      notes.push(`${name} was not downloaded within this call; manus_get downloads it.`);
       continue;
     }
     // eslint-disable-next-line no-await-in-loop -- sequential downloads share one budget
@@ -129,12 +139,16 @@ export async function autoDownload(client: DownloadClient, dir: string, record: 
     const dest = await freePath(outputsDir, name);
     try {
       // eslint-disable-next-line no-await-in-loop -- see above
-      const bytes = await downloadTo(client, attachment.url, dest, budget - used);
+      const bytes = await downloadTo(client, attachment.url, dest, budget - used, signal);
       used += bytes;
-      outputs.files.push({ name, local_path: path.relative(dir, dest), bytes, file_uid: attachment.file_uid ?? null });
+      outputs.files.push({ name, local_path: path.relative(dir, dest), bytes, file_uid: uid });
     } catch (error) {
+      if (signal?.aborted) {
+        notes.push(`${name} was not downloaded within this call; manus_get downloads it.`);
+        continue;
+      }
       const reason = error instanceof BudgetExceededError ? `over the ${maxMb} MB auto-download budget` : describeError(error);
-      outputs.skipped.push({ name, reason });
+      outputs.skipped.push({ name, reason, file_uid: uid });
       notes.push(`${name} was not downloaded (${reason}); fetch it with manus_download.`);
     }
   }
@@ -184,7 +198,7 @@ export async function downloadArtifacts(client: ArtifactClient, dir: string, rec
         bytes,
         file_uid: attachment.file_uid ?? null
       });
-      outputs.skipped = outputs.skipped.filter((entry) => entry.name !== name);
+      outputs.skipped = outputs.skipped.filter((entry) => !sameArtifact(entry, attachment.file_uid ?? null, name));
     } catch (error) {
       notes.push(`${name} could not be downloaded: ${describeError(error)}`);
     }
@@ -225,6 +239,6 @@ async function freshArtifactUrl(client: Pick<ManusClient, 'artifactList'>, taskI
 export function localPathOf(dir: string, outputs: TaskOutputsRecord | null | undefined, attachment: TaskAttachment, name: string): string | null {
   if (!outputs) return null;
   const uid = attachment.file_uid ?? null;
-  const match = outputs.files.findLast((file) => (uid !== null && file.file_uid === uid) || file.name === name);
+  const match = outputs.files.findLast((file) => sameArtifact(file, uid, name));
   return match ? path.resolve(dir, match.local_path) : null;
 }

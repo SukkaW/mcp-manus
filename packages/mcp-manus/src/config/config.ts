@@ -6,6 +6,8 @@ import { z } from 'zod';
 import type { BridgePaths } from './paths';
 
 export const LAYOUT_VERSION = 1;
+/** Leaves a sync about a minute under the Codex `tool_timeout_sec` that install writes (CODEX_TOOL_TIMEOUT_SEC). */
+export const MAX_WAIT_SECONDS = 840;
 
 /** `~/Manus MCP/.bridge/config.json` (design 6.3). The API key itself never lives here (D15). */
 export const configSchema = z.object({
@@ -33,7 +35,8 @@ export const configSchema = z.object({
     effort: z.enum(AGENT_EFFORTS).nullable().default(null),
     interactive_mode: z.boolean().default(true),
     isolation: z.enum(['shared', 'worktree']).default('shared'),
-    wait_seconds: z.number().int().min(0).max(1800).default(600),
+    /** Larger values are cut to the cap rather than rejected, which would fail every call. */
+    wait_seconds: z.number().int().min(0).transform((value) => Math.min(value, MAX_WAIT_SECONDS)).default(600),
     locale: z.string().min(1).nullable().default(null),
     share_visibility: z.enum(['private', 'team', 'public']).default('private'),
     /** Absolute paths attached to every `manus_delegate`, such as a rules file (design D5). */

@@ -121,7 +121,7 @@
             "description": "How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.",
             "type": "integer",
             "minimum": 0,
-            "maximum": 1800
+            "maximum": 840
           }
         },
         "required": [
@@ -166,7 +166,7 @@
             "description": "How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.",
             "type": "integer",
             "minimum": 0,
-            "maximum": 1800
+            "maximum": 840
           }
         },
         "required": [
@@ -727,7 +727,7 @@
             "description": "How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.",
             "type": "integer",
             "minimum": 0,
-            "maximum": 1800
+            "maximum": 840
           }
         },
         "required": [
@@ -779,7 +779,7 @@
             "description": "How long to wait for the task to finish before returning status running. 0 returns right away. Default from config, normally 600.",
             "type": "integer",
             "minimum": 0,
-            "maximum": 1800
+            "maximum": 840
           }
         },
         "required": [

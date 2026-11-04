@@ -83,8 +83,20 @@ describe('config', () => {
     await writeFile(paths.configFile, '{');
     await expect(loadConfig(paths)).toBeRejectedWith(ConfigError, 'not valid JSON');
 
-    await writeFile(paths.configFile, JSON.stringify({ version: 1, defaults: { wait_seconds: 5000 } }));
+    await writeFile(paths.configFile, JSON.stringify({ version: 1, defaults: { wait_seconds: -1 } }));
     await expect(loadConfig(paths)).toBeRejectedWith(ConfigError, 'wait_seconds');
+  });
+
+  it('cuts a wait_seconds above the cap to the cap', async () => {
+    const paths = resolvePaths({ MANUS_MCP_ROOT: path.join(dir, 'long-wait') });
+    await mkdir(paths.bridgeDir, { recursive: true });
+    const cases = [[840, 840], [841, 840], [1800, 840]];
+    for (let i = 0, len = cases.length; i < len; i++) {
+      // eslint-disable-next-line no-await-in-loop -- one file at a time
+      await writeFile(paths.configFile, JSON.stringify({ version: 1, defaults: { wait_seconds: cases[i][0] } }));
+      // eslint-disable-next-line no-await-in-loop -- see above
+      expect((await loadConfig(paths))?.defaults.wait_seconds).toEqual(cases[i][1]);
+    }
   });
 
   it('lets MANUS_DEVICE_ID override the configured device', () => {

@@ -190,6 +190,19 @@ describe('ManusClient', () => {
     }
   });
 
+  it('lets the caller\'s signal end a download whose response never starts', async () => {
+    const client = new ManusClient({
+      getApiKey: () => 'k',
+      fetch: (_input, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      })
+    });
+    const stop = new AbortController();
+    const download = client.downloadFromUrl('https://storage.example/a.bin', stop.signal);
+    stop.abort();
+    await expect(download).toBeRejectedWith(ManusApiError);
+  });
+
   it('retries a GET after network failures and 5xx, but never a POST or a timeout', async () => {
     const { client, calls } = createClient([
       new TypeError('fetch failed'),
