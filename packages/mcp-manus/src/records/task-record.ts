@@ -77,8 +77,12 @@ export interface TaskRecord {
   deleted_at: string | null,
   /** ID of the newest event in `.raw/messages.jsonl`. */
   event_cursor: string | null,
-  /** The MCP server process that keeps syncing this record while the task runs; `mcp-manus wait` watches the file while that pid is alive. */
-  follower: { pid: number, started_at: string } | null,
+  /**
+   * The MCP server process that keeps syncing this record while the task runs. Its follower refreshes `beat_at`
+   * every minute; `mcp-manus wait` watches the file while that pid is alive and the beats keep coming. Servers that
+   * do not beat write no `beat_at`.
+   */
+  follower: { pid: number, started_at: string, beat_at?: string } | null,
   error: string | null
 }
 

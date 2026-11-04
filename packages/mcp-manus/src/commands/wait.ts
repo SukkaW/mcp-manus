@@ -5,6 +5,7 @@ import process from 'node:process';
 import { wait } from 'foxts/wait';
 import { waitForTasks } from '../bridge/delegate';
 import type { BridgeContext } from '../bridge/delegate';
+import { BEAT_LOCK_WAIT_MS, FOLLOWER_BEAT_MS, FOLLOWER_STALE_MS } from '../bridge/follow';
 import { STALE_TERMINAL_GRACE_MS } from '../bridge/poll';
 import { bridgeResultSchema, digestOf } from '../bridge/result';
 import type { TaskDigest } from '../bridge/result';
@@ -25,14 +26,22 @@ export interface WaitOptions {
 }
 
 /**
- * True while the MCP server named in the record follows the current turn. A marker older than the turn
- * may outlive its follower in a server that is still running, and trusting it would wait on a record nobody writes.
+ * True while an MCP server follows the task: its process is alive and its follower beat recently. A marker
+ * without recent beats may outlive its follower in a server that is still running, and trusting it would wait
+ * on a record nobody writes. A beat from the future (the clock stepped back) counts only as far as a recent one.
  */
-export function followerAlive(record: TaskRecord): boolean {
-  return record.follower !== null
-    && Date.parse(record.follower.started_at) >= Date.parse(currentTurn(record).started_at)
+export function followerAlive(record: TaskRecord, now: number): boolean {
+  return record.follower?.beat_at !== undefined
+    && Math.abs(now - Date.parse(record.follower.beat_at)) < FOLLOWER_STALE_MS
     && processAlive(record.follower.pid);
 }
+
+/**
+ * Polls a live follower's stale beat gets before the API takes over, about a beat period: after a wake the
+ * follower's overdue beat comes within its next poll wait. Counted in polls, not time, because Node's clocks keep
+ * running while the Mac sleeps; a sleep inside the grace then costs one poll instead of all of it.
+ */
+const BEAT_GRACE_POLLS = Math.ceil((FOLLOWER_BEAT_MS + BEAT_LOCK_WAIT_MS) / POLL_MS);
 
 const settled = (status: string): boolean => status !== 'running' && status !== 'creating';
 
@@ -71,7 +80,13 @@ async function digestFromDisk(dir: string, record: TaskRecord): Promise<TaskDige
  * server follows the task, so a background shell can wait without reading the API key; falls back to the
  * API when no live follower is recorded.
  */
-export async function runWait(taskIds: readonly string[], options: WaitOptions, env: NodeJS.ProcessEnv = process.env, now: () => number = Date.now, sleep: (ms: number) => Promise<void> = wait): Promise<number> {
+export async function runWait(
+  taskIds: readonly string[],
+  options: WaitOptions,
+  env: NodeJS.ProcessEnv = process.env,
+  now: () => number = Date.now,
+  sleep: (ms: number) => Promise<void> = wait
+): Promise<number> {
   const paths = resolvePaths(env);
   const dirs = new Map<string, string>();
   for (let i = 0, len = taskIds.length; i < len; i++) {
@@ -88,6 +103,8 @@ export async function runWait(taskIds: readonly string[], options: WaitOptions, 
   const rows = new Map<string, TaskDigest>();
   let pending = [...taskIds];
   let ctx: BridgeContext | undefined;
+  /** Each task's stale beat and the polls it has stayed unchanged. */
+  const staleBeats = new Map<string, { beatAt: string, polls: number }>();
   for (;;) {
     // eslint-disable-next-line no-await-in-loop -- one read per task per second
     const records = await Promise.all(pending.map(async (taskId) => [taskId, await readTaskRecord(dirs.get(taskId)!)] as const));
@@ -99,7 +116,18 @@ export async function runWait(taskIds: readonly string[], options: WaitOptions, 
     const unfollowed: string[] = [];
     for (let i = 0, len = records.length; i < len; i++) {
       const [taskId, record] = records[i];
-      if (!recordSettled(record) && !followerAlive(record)) unfollowed.push(taskId);
+      if (recordSettled(record) || followerAlive(record, now())) continue;
+      // A server that does not beat never will, so only a beating follower gets the grace.
+      const beatAt = record.follower?.beat_at;
+      if (beatAt !== undefined && processAlive(record.follower!.pid)) {
+        const seen = staleBeats.get(taskId);
+        if (seen?.beatAt !== beatAt) {
+          staleBeats.set(taskId, { beatAt, polls: 0 });
+          continue;
+        }
+        if (++seen.polls < BEAT_GRACE_POLLS) continue;
+      }
+      unfollowed.push(taskId);
     }
     if (unfollowed.length > 0) {
       console.error(`No mcp-manus server is following ${unfollowed.join(', ')}; polling the Manus API instead.`);
