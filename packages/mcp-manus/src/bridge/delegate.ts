@@ -33,7 +33,7 @@ import { isActive, STALE_TERMINAL_GRACE_MS, trustsTerminal, waitForTask } from '
 import type { WaitForTaskOptions, WaitOutcome } from './poll';
 import { capResult, digestOf, nextHint } from './result';
 import type { BridgeResult, Pending, TaskDigest } from './result';
-import { classifyWaiting, deriveStatus, latestErrorText } from './status';
+import { classifyWaiting, currentTurnEvents, deriveStatus, latestErrorText } from './status';
 import { addWorktree, repoRoot } from './worktree';
 
 export { BridgeError };
@@ -218,7 +218,8 @@ interface BuiltResult {
   finalText: string | undefined
 }
 
-function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: Task, events: readonly TaskEvent[], full: boolean): BuiltResult {
+function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: Task, allEvents: readonly TaskEvent[], full: boolean): BuiltResult {
+  const events = currentTurnEvents(allEvents);
   const notes: string[] = [];
   const extracted = structuredOutput(events);
   const envelope = extracted?.success ? parseEnvelope(extracted.value) : undefined;
@@ -327,7 +328,7 @@ export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: 
         downloaded = await downloadArtifacts(ctx.client, dir, snapshot, fetched ?? await readRawEvents(dir), options.download);
       } else if (!isActive(task) && snapshot.target === 'sandbox') {
         // eslint-disable-next-line no-await-in-loop -- see above
-        downloaded = await autoDownload(ctx.client, dir, snapshot, fetched ?? await readRawEvents(dir), ctx.config.limits.auto_download_max_mb, options.downloadSignal);
+        downloaded = await autoDownload(ctx.client, dir, snapshot, currentTurnEvents(fetched ?? await readRawEvents(dir)), ctx.config.limits.auto_download_max_mb, options.downloadSignal);
       }
 
       let result: BridgeResult | undefined;
@@ -642,6 +643,10 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
         onProgress: controls.onProgress
           ? (current, elapsedMs) => controls.onProgress!(`${entry.record.task_id}: ${current?.status ?? 'unknown'} for ${Math.round(elapsedMs / 1000)} s`)
           : undefined
+      }).catch((error: unknown) => {
+        // The call fails with this error; the other loops would keep polling until the deadline.
+        stopOthers.abort();
+        throw error;
       });
       if (mode === 'any' && outcome.settled) stopOthers.abort();
       return outcome;

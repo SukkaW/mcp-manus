@@ -7,6 +7,7 @@ import process from 'node:process';
 import { mock } from 'node:test';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
+import { createFixedArray } from 'foxts/create-fixed-array';
 import { wait } from 'foxts/wait';
 import type { TaskEvent } from 'manus-api';
 import { resolvePaths } from '../config/paths';
@@ -114,6 +115,29 @@ describe('records/task-record', () => {
     await writeFile(path.join(orphaned, 'pid'), String(child.pid));
     expect(await withTaskLock(paths, 'lock03', () => Promise.resolve('ran'))).toEqual('ran');
   });
+
+  it('lets one contender at a time take over a lock whose owner has exited', async () => {
+    const child = spawn('true');
+    await once(child, 'exit');
+    const orphaned = path.join(locksDir(paths), 'lock09.lock');
+    const race = async () => {
+      await mkdir(orphaned, { recursive: true });
+      await writeFile(path.join(orphaned, 'pid'), String(child.pid));
+      let holders = 0;
+      let most = 0;
+      await Promise.all(createFixedArray(8).map(() => withTaskLock(paths, 'lock09', async () => {
+        most = Math.max(most, ++holders);
+        await wait(20);
+        holders--;
+      })));
+      return most;
+    };
+    // The race does not show on every try.
+    for (let round = 0; round < 4; round++) {
+      // eslint-disable-next-line no-await-in-loop -- one race per round
+      expect(await race()).toEqual(1);
+    }
+  }).timeout(15000);
 
   it('keeps a held lock fresh, so a long hold is not taken for a dead one', async () => {
     const lock = path.join(locksDir(paths), 'lock04.lock');

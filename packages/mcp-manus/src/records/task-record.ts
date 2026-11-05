@@ -330,6 +330,7 @@ const LOCK_STALE_MS = 60000;
 const LOCK_REFRESH_MS = 15000;
 const LOCK_WAIT_MS = 15000;
 const LOCK_POLL_MS = 250;
+const TAKEOVER_STALE_MS = 5000;
 
 /** `kill -0` only probes; false once the pid has exited. EPERM means the process exists but may not be signalled (another user, or a sandbox). */
 export function processAlive(pid: number): boolean {
@@ -368,6 +369,43 @@ export function withSyncLock<T>(paths: BridgePaths, shortId: string, fn: () => P
   return withLock(paths, shortId, `${shortId}.sync.lock`, fn, waitMs);
 }
 
+/** Whether the lock was left behind by a dead process; undefined once it is gone. */
+async function lockStale(lock: string, ownerFile: string): Promise<boolean | undefined> {
+  let age: number;
+  try {
+    age = Date.now() - (await stat(lock)).mtimeMs;
+  } catch {
+    return undefined;
+  }
+  // The pid file lands right after mkdir; a lock seen without one is judged by age alone.
+  const owner = Number(await readFile(ownerFile, 'utf8').catch(() => '0'));
+  return age > LOCK_STALE_MS || (owner > 0 && !processAlive(owner));
+}
+
+/**
+ * Removes a stale lock one contender at a time, judging it again under the guard: otherwise a contender that
+ * judged the old lock stale could remove the lock another contender has just taken, and both would hold it.
+ * False while another contender's takeover is under way.
+ */
+async function removeStaleLock(lock: string, ownerFile: string): Promise<boolean> {
+  const guard = `${lock}.takeover`;
+  try {
+    await mkdir(guard);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    // A takeover takes milliseconds; an older guard was left by a process that died during one.
+    const guardTime = (await stat(guard).catch(() => null))?.mtimeMs;
+    if (guardTime !== undefined && Date.now() - guardTime > TAKEOVER_STALE_MS) await rm(guard, { recursive: true, force: true });
+    return false;
+  }
+  try {
+    if (await lockStale(lock, ownerFile)) await rm(lock, { recursive: true, force: true });
+    return true;
+  } finally {
+    await rm(guard, { recursive: true, force: true });
+  }
+}
+
 async function withLock<T>(paths: BridgePaths, shortId: string, name: string, fn: () => Promise<T>, waitMs: number): Promise<T> {
   const dir = locksDir(paths);
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -389,22 +427,11 @@ async function withLock<T>(paths: BridgePaths, shortId: string, name: string, fn
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
-    let age: number;
-    let owner: number;
-    try {
-      // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
-      age = Date.now() - (await stat(lock)).mtimeMs;
-      // The pid file lands right after mkdir; a lock seen without one is judged by age alone.
-      // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
-      owner = Number(await readFile(ownerFile, 'utf8').catch(() => '0'));
-    } catch {
-      continue;
-    }
-    if (age > LOCK_STALE_MS || (owner > 0 && !processAlive(owner))) {
-      // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
-      await rm(lock, { recursive: true, force: true });
-      continue;
-    }
+    // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
+    const stale = await lockStale(lock, ownerFile);
+    if (stale === undefined) continue;
+    // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
+    if (stale && await removeStaleLock(lock, ownerFile)) continue;
     if (Date.now() - started > waitMs) {
       throw new LockTimeoutError(`Task ${shortId} is being updated by another mcp-manus process; try again in a moment.`);
     }

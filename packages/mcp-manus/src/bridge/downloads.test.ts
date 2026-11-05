@@ -9,7 +9,7 @@ import { FakeManus } from '../../test/fake-manus';
 import { BridgeError } from '../errors';
 import { newTaskRecord } from '../records/task-record';
 import type { TaskOutputsRecord, TaskRecord } from '../records/task-record';
-import { autoDownload, downloadArtifacts, localPathOf, removeAddedOutputs, safeFileName } from './downloads';
+import { autoDownload, downloadArtifacts, downloadTo, localPathOf, removeAddedOutputs, safeFileName } from './downloads';
 
 const MB = 1024 * 1024;
 
@@ -171,6 +171,24 @@ describe('bridge/downloads', () => {
     expect(outputs.files[0].local_path).toEqual('outputs/report-2.md');
     expect(await readFile(path.join(dir, 'outputs', 'report.md'), 'utf8')).toEqual('old');
     expect(await readFile(path.join(dir, 'outputs', 'report-2.md'), 'utf8')).toEqual('new');
+  });
+
+  it('leaves a .part file it did not create alone and downloads under a free name', async () => {
+    const dir = await taskDir();
+    await mkdir(path.join(dir, 'outputs'));
+    const foreign = path.join(dir, 'outputs', 'report.md.part');
+    await writeFile(foreign, 'in progress');
+    const fresh = fake.artifact('report.md', 'new');
+    const { outputs } = await autoDownload(client, dir, record(), finalMessage([fresh]), 100);
+    expect(outputs.files[0].local_path).toEqual('outputs/report-2.md');
+    expect(await readFile(foreign, 'utf8')).toEqual('in progress');
+
+    let failure: unknown;
+    await downloadTo(client, fresh.url!, path.join(dir, 'outputs', 'report.md')).catch((error: unknown) => {
+      failure = error;
+    });
+    expect((failure as NodeJS.ErrnoException).code).toEqual('EEXIST');
+    expect(await readFile(foreign, 'utf8')).toEqual('in progress');
   });
 
   it('manus_download fetches named artifacts into another directory and falls back to artifact.list for a refused link', async () => {

@@ -4,6 +4,7 @@ import { mkdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { falseFn, trueFn } from 'foxts/noop';
 import { ManusApiError, outputAttachments } from 'manus-api';
 import type { ManusClient, TaskAttachment, TaskEvent } from 'manus-api';
 import { BridgeError, describeError } from '../errors';
@@ -24,18 +25,16 @@ export function safeFileName(attachment: TaskAttachment, index: number): string 
   return cleaned || `attachment-${index + 1}`;
 }
 
-/** Never overwrites: `name.ext`, then `name-2.ext`, `name-3.ext`, and so on. */
+const exists = (file: string): Promise<boolean> => stat(file).then(trueFn).catch(falseFn);
+
+/** Never overwrites: `name.ext`, then `name-2.ext`, `name-3.ext`, and so on. A name whose `.part` exists is taken too: another download may be writing it. */
 async function freePath(dir: string, name: string): Promise<string> {
   const ext = path.extname(name);
   const stem = name.slice(0, name.length - ext.length);
   for (let n = 1; ; n++) {
     const candidate = path.join(dir, n === 1 ? name : `${stem}-${n}${ext}`);
-    try {
-      // eslint-disable-next-line no-await-in-loop -- probes names in order
-      await stat(candidate);
-    } catch {
-      return candidate;
-    }
+    // eslint-disable-next-line no-await-in-loop -- probes names in order
+    if (!(await exists(candidate)) && !(await exists(`${candidate}.part`))) return candidate;
   }
 }
 
@@ -73,7 +72,8 @@ export async function downloadTo(client: DownloadClient, url: string, dest: stri
     await pipeline(res.body, meter, createWriteStream(part, { flags: 'wx', mode: 0o600 }), { signal });
     await rename(part, dest);
   } catch (error) {
-    await rm(part, { force: true });
+    // EEXIST: the `.part` was already there, so it belongs to another download and is left alone.
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await rm(part, { force: true });
     throw error;
   }
   return bytes;

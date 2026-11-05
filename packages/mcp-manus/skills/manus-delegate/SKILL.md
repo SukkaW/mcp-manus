@@ -60,7 +60,7 @@ Pick `local` when the task must touch this Mac's files, apps or logins. Pick `sa
 
 - The task changes the current project: pass the project's absolute path as `working_directory`. Manus writes straight into it, so make sure uncommitted work is safe first and review `changed_files` afterwards.
 - The task is unrelated to a project: omit `working_directory`. The bridge creates an isolated `workspace/` inside `task_dir`.
-- `working_directory` is for `local` only. `isolation=worktree` is not available yet; `shared` is the only mode.
+- `working_directory` is for `local` only. `isolation=worktree` checks out a new branch `manus/<id>` of that repository into a git worktree under `task_dir` and works there; `working_directory` must be inside a git repository. `shared` (the default) works directly in `working_directory`.
 - Manus may create a `.manus/` directory inside the working directory. Add it to `.gitignore` in repositories you pass.
 
 ## Choose the profile and effort

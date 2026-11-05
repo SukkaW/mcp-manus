@@ -206,6 +206,24 @@ describe('bridge/delegate', () => {
     expect(fake.state(first.task_id).detailCalls).toBeGreaterThanOrEqual(3);
   });
 
+  it('reports only the current turn, not an earlier turn\'s envelope', async () => {
+    const fake = new FakeManus();
+    fake.nextFinish = {
+      envelope: { outcome: 'needs_input', summary: 'Need a choice.', question: { text: 'PDF or DOCX?', options: ['PDF', 'DOCX'], requires_human: false }, changed_files: ['a.ts'], open_questions: [] },
+      text: 'Which format?'
+    };
+    const ctx = createContext(root, fake);
+    const first = await createDelegation(ctx, { prompt: 'Export', target: 'sandbox' }, { waitSeconds: 600 });
+    expect(first.status).toEqual('needs_input');
+
+    fake.finishWith(first.task_id, null, 'Exported as PDF.');
+    const second = await replyToTask(ctx, { task_id: first.task_id, message: 'PDF' }, { waitSeconds: 600 });
+    expect(second.status).toEqual('completed');
+    expect(second.summary).toEqual('Exported as PDF.');
+    expect(second.pending).toEqual(null);
+    expect(second.changed_files).toEqual([]);
+  });
+
   it('digests each round and overwrites result.json with the latest one', async () => {
     const fake = new FakeManus();
     const question = `Which of these ${'very long '.repeat(80)}formats?`;
@@ -307,6 +325,24 @@ describe('bridge/delegate', () => {
     ]);
   });
 
+  it('stops polling the other tasks once one task\'s wait fails', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    fake.nextScript = ['running'];
+    const slow = await createDelegation(ctx, { prompt: 'slow', target: 'sandbox' }, { waitSeconds: 0 });
+    const gone = await createDelegation(ctx, { prompt: 'gone', target: 'sandbox' }, { waitSeconds: 0 });
+    fake.tasks.delete(gone.task_id);
+
+    let failed = false;
+    await waitForTasks(ctx, [slow.task_id, gone.task_id], 'all', { waitSeconds: 600 }).catch(() => {
+      failed = true;
+    });
+    expect(failed).toEqual(true);
+    const calls = fake.state(slow.task_id).detailCalls;
+    await wait(50);
+    expect(fake.state(slow.task_id).detailCalls - calls).toBeLessThanOrEqual(1);
+  });
+
   it('reads a task back and fails clearly for unknown ids', async () => {
     const fake = new FakeManus();
     const ctx = createContext(root, fake);
@@ -380,6 +416,19 @@ describe('bridge/delegate', () => {
 
     const [second] = await waitForTasks(ctx, [first.task_id], 'any', { waitSeconds: 600 });
     expect(second.artifacts[0].local_path).toEqual(path.join(first.task_dir, 'outputs', 'report-2.md'));
+    expect(await readFile(second.artifacts[0].local_path!, 'utf8')).toEqual('two');
+  });
+
+  it('downloads the artifacts the current turn lists, even when its last message is not marked as the result', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('turn1.md', 'one')] };
+    const first = await createDelegation(ctx, { prompt: 'Report', target: 'sandbox' }, { waitSeconds: 600 });
+    expect(first.artifacts.map((artifact) => artifact.name)).toEqual(['turn1.md']);
+
+    fake.state(first.task_id).finish = { envelope: null, text: 'Notes attached.', attachments: [fake.artifact('turn2.md', 'two')], unmarked: true };
+    const second = await replyToTask(ctx, { task_id: first.task_id, message: 'Add notes' }, { waitSeconds: 600 });
+    expect(second.artifacts.map((artifact) => artifact.name)).toEqual(['turn2.md']);
     expect(await readFile(second.artifacts[0].local_path!, 'utf8')).toEqual('two');
   });
 

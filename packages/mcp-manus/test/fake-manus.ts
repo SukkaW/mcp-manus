@@ -17,7 +17,9 @@ export interface FakeFinish {
   envelope: Record<string, unknown> | null,
   text: string,
   /** Output files of the final answer, from `artifact()`. */
-  attachments?: TaskAttachment[]
+  attachments?: TaskAttachment[],
+  /** The final message comes without `delivery_kind: "result"`. */
+  unmarked?: boolean
 }
 
 interface StoredBody {
@@ -259,7 +261,7 @@ export class FakeManus {
     if (status === 'stopped' && !state.finished && state.detailCalls > state.finishAt) {
       state.finished = true;
       const finishEvents = [
-        this.event('assistant_message', { assistant_message: { content: state.finish.text, delivery_kind: 'result', attachments: state.finish.attachments } }),
+        this.event('assistant_message', { assistant_message: { content: state.finish.text, delivery_kind: state.finish.unmarked ? undefined : 'result', attachments: state.finish.attachments } }),
         this.event('status_update', { status_update: { agent_status: 'stopped', brief: 'Manus finished working' } })
       ];
       if (state.finish.envelope) {

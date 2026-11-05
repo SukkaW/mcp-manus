@@ -1,5 +1,5 @@
 import { execFile as execFileCb } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -61,6 +61,23 @@ describe('bridge/worktree', () => {
     expect(await removeWorktree(repo, worktree)).toEqual('missing');
     // The branch stays for the user to inspect or delete.
     expect((await git(repo, 'branch', '--list', 'manus/abc123')).stdout).toInclude('manus/abc123');
+  });
+
+  it('finds a worktree reached through a symlinked parent, so a dirty one is not taken for missing', async () => {
+    const dest = path.join(root, 'task-3', 'worktree');
+    await mkdir(path.dirname(dest), { recursive: true });
+    await addWorktree(repo, 'manus/link00', dest);
+    await writeFile(path.join(dest, 'src', 'b.txt'), 'b\n');
+    await symlink(root, path.join(root, 'link'));
+    expect(await removeWorktree(repo, path.join(root, 'link', 'task-3', 'worktree'))).toEqual('dirty');
+  });
+
+  it('finds a worktree added under a path whose letter case differs from the disk', async () => {
+    await mkdir(path.join(root, 'task-4'));
+    const dest = path.join(root, 'TASK-4', 'worktree');
+    await addWorktree(repo, 'manus/case00', dest);
+    await writeFile(path.join(dest, 'src', 'b.txt'), 'b\n');
+    expect(await removeWorktree(repo, dest)).toEqual('dirty');
   });
 
   it('reports a worktree whose directory was deleted as prunable', async () => {

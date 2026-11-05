@@ -1,4 +1,5 @@
 import { realpath } from 'node:fs/promises';
+import path from 'node:path';
 import { defaultExecFile } from '../credentials/exec';
 import type { ExecFile, ExecFileError } from '../credentials/exec';
 import { BridgeError } from '../errors';
@@ -36,7 +37,10 @@ export type WorktreeRemoval = 'removed' | 'dirty' | 'missing';
 /** A worktree with uncommitted changes is left alone; the branch stays in the repository either way (design D14.9). */
 export async function removeWorktree(repo: string, dest: string, execFile: ExecFile = defaultExecFile): Promise<WorktreeRemoval> {
   const listed = await listWorktrees(repo, execFile);
-  const entry = listed.find((worktree) => worktree.path === dest);
+  // git resolves symlinks (`/tmp`, a moved `MANUS_MCP_ROOT`) but keeps the letter case it was given, while realpath also
+  // fixes the case; a path matching neither reads as missing, and `clean` would trash uncommitted work.
+  const real = path.join(await realpath(path.dirname(dest)).catch(() => path.dirname(dest)), path.basename(dest));
+  const entry = listed.find((worktree) => worktree.path === dest || worktree.path === real);
   if (!entry) return 'missing';
   if (!entry.prunable && (await git(execFile, dest, ['status', '--porcelain'])).trim() !== '') return 'dirty';
   await git(execFile, repo, ['worktree', 'remove', '--force', dest]);

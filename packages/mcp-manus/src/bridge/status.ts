@@ -30,6 +30,14 @@ function failedInCurrentTurn(events: readonly TaskEvent[]): boolean {
   return false;
 }
 
+/** The events after the newest user message, so a follow-up turn never reports an earlier turn's answer, question or files. */
+export function currentTurnEvents(events: readonly TaskEvent[]): readonly TaskEvent[] {
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].type === 'user_message') return events.slice(i + 1);
+  }
+  return events;
+}
+
 /**
  * Maps the API state to the result status (design D9, D11; P0 G1 to G4). `events` must be in
  * ascending order. `turnElapsedMs` is the time since the turn's API call returned: `task.detail`
