@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -8,6 +8,7 @@ import { mock } from 'node:test';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
 import { createFixedArray } from 'foxts/create-fixed-array';
+import { asyncNoop } from 'foxts/noop';
 import { wait } from 'foxts/wait';
 import type { TaskEvent } from 'manus-api';
 import { resolvePaths } from '../config/paths';
@@ -71,6 +72,11 @@ describe('records/task-record', () => {
     const second = await mergeNewEvents(dir, [event('e1'), event('e2'), event('e3')]);
     expect(second.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
     expect((await readRawEvents(dir)).map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
+
+    // A write torn mid-line must not swallow the next event.
+    await appendFile(path.join(dir, TASK_FILES.rawEvents), '{"id":"e4","ty');
+    await mergeNewEvents(dir, [event('e4'), event('e5')]);
+    expect((await readRawEvents(dir)).map((e) => e.id)).toEqual(['e1', 'e2', 'e3', 'e4', 'e5']);
   });
 
   it('finds a task directory through the index, and by scanning when the index is missing', async () => {
@@ -138,6 +144,29 @@ describe('records/task-record', () => {
       expect(await race()).toEqual(1);
     }
   }).timeout(15000);
+
+  it('ends a lock wait when the caller\'s signal fires', async () => {
+    const started = Date.now();
+    await withTaskLock(paths, 'lock10', async () => {
+      await expect(withTaskLock(paths, 'lock10', asyncNoop, 10000, AbortSignal.timeout(100))).toBeRejectedWith(LockTimeoutError);
+    });
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('leaves a takeover in progress to its holder for as long as a lock stays fresh', async () => {
+    const child = spawn('true');
+    await once(child, 'exit');
+    const orphaned = path.join(locksDir(paths), 'lock11.lock');
+    await mkdir(orphaned, { recursive: true });
+    await writeFile(path.join(orphaned, 'pid'), String(child.pid));
+    // A holder that stalled ten seconds into its takeover still owns it.
+    const guard = `${orphaned}.takeover`;
+    await mkdir(guard);
+    const stalled = new Date(Date.now() - 10000);
+    await utimes(guard, stalled, stalled);
+    await expect(withTaskLock(paths, 'lock11', asyncNoop, 600)).toBeRejectedWith(LockTimeoutError);
+    expect((await stat(guard)).isDirectory()).toEqual(true);
+  });
 
   it('keeps a held lock fresh, so a long hold is not taken for a dead one', async () => {
     const lock = path.join(locksDir(paths), 'lock04.lock');

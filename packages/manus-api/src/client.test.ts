@@ -4,6 +4,7 @@ import { describe, it } from 'mocha';
 import { expect } from 'earl';
 import { nullthrow } from 'foxts/guard';
 import { noop } from 'foxts/noop';
+import { wait } from 'foxts/wait';
 import { ManusApiError, ManusClient } from './client';
 import type { PollQueue } from './client';
 
@@ -201,6 +202,36 @@ describe('ManusClient', () => {
     const download = client.downloadFromUrl('https://storage.example/a.bin', stop.signal);
     stop.abort();
     await expect(download).toBeRejectedWith(ManusApiError);
+  });
+
+  it('lets the caller\'s signal end a hanging API request and the retries of a failing one', async () => {
+    const hanging = new ManusClient({
+      getApiKey: () => 'k',
+      fetch: (_input, init) => new Promise<Response>((_resolve, reject) => {
+        if (init?.signal?.aborted) reject(new Error('aborted'));
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      })
+    });
+    const stop = new AbortController();
+    const detail = hanging.taskDetail('t1', stop.signal);
+    stop.abort();
+    await expect(detail).toBeRejectedWith(ManusApiError);
+
+    let calls = 0;
+    const failing = new ManusClient({
+      getApiKey: () => 'k',
+      fetch() {
+        calls++;
+        return Promise.resolve(jsonResponse(503, { ok: false }));
+      }
+    });
+    const stopRetries = new AbortController();
+    const listed = failing.taskListMessages({ task_id: 't1' }, stopRetries.signal);
+    listed.catch(noop);
+    await wait(50);
+    stopRetries.abort();
+    await expect(listed).toBeRejectedWith(ManusApiError);
+    expect(calls).toEqual(1);
   });
 
   it('retries a GET after network failures and 5xx, but never a POST or a timeout', async () => {

@@ -33,6 +33,20 @@ describe('bridge/envelope', () => {
     expect(schemaDepth({ type: 'object', properties: { a: { type: 'string' } } })).toEqual(1);
     expect(schemaDepth({ type: 'object', properties: { a: { type: 'array', items: { type: 'object', properties: { b: { type: 'string' } } } } } })).toEqual(3);
     expect(schemaDepth({ type: 'object', properties: { a: { anyOf: [{ type: 'null' }, { type: 'object', properties: {} }] } } })).toEqual(2);
+    // Every keyword that nests a schema counts.
+    const deep = { type: 'object', properties: { b: { type: 'object', properties: {} } } };
+    expect(schemaDepth({ type: 'object', properties: { a: { oneOf: [deep] } } })).toEqual(3);
+    expect(schemaDepth({ type: 'object', properties: { a: { allOf: [deep] } } })).toEqual(3);
+    expect(schemaDepth({ type: 'object', additionalProperties: deep })).toEqual(3);
+    expect(schemaDepth({ type: 'object', properties: { a: { type: 'array', prefixItems: [deep] } } })).toEqual(4);
+    expect(schemaDepth({ type: 'object', properties: { a: { $ref: '#/$defs/deep' } }, $defs: { deep } })).toEqual(3);
+    expect(schemaDepth({ type: 'object', properties: { a: { $ref: '#/$defs/node' } }, $defs: { node: { type: 'object', properties: { next: { $ref: '#/$defs/node' } } } } })).toEqual(Infinity);
+    expect(schemaDepth({ type: 'object', patternProperties: { '^x': deep } })).toEqual(3);
+    expect(schemaDepth({ type: 'object', dependentSchemas: { a: deep } })).toEqual(3);
+    expect(schemaDepth({ type: 'object', properties: { a: { not: deep } } })).toEqual(3);
+    // eslint-disable-next-line sukka/unicorn/no-thenable -- JSON Schema's if/then/else keywords
+    expect(schemaDepth({ type: 'object', properties: { a: { if: { type: 'string' }, then: deep, else: deep } } })).toEqual(3);
+    expect(schemaDepth({ type: 'object', properties: { a: { type: 'array', contains: deep } } })).toEqual(4);
     expect(MAX_RESULT_SCHEMA_DEPTH).toEqual(4);
   });
 });

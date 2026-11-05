@@ -10,6 +10,7 @@ import { STALE_TERMINAL_GRACE_MS } from '../bridge/poll';
 import { bridgeResultSchema, digestOf } from '../bridge/result';
 import type { TaskDigest } from '../bridge/result';
 import { resolvePaths } from '../config/paths';
+import { describeError } from '../errors';
 import { createContextFactory } from '../mcp/context';
 import { TASK_FILES } from '../records/layout';
 import { currentTurn, findTaskDir, processAlive, readTaskRecord } from '../records/task-record';
@@ -105,6 +106,7 @@ export async function runWait(
   let ctx: BridgeContext | undefined;
   /** Each task's stale beat and the polls it has stayed unchanged. */
   const staleBeats = new Map<string, { beatAt: string, polls: number }>();
+  let failure: unknown;
   for (;;) {
     // eslint-disable-next-line no-await-in-loop -- one read per task per second
     const records = await Promise.all(pending.map(async (taskId) => [taskId, await readTaskRecord(dirs.get(taskId)!)] as const));
@@ -135,8 +137,14 @@ export async function runWait(
       ctx ??= await createContextFactory(env)({ name: 'mcp-manus' });
       const remaining = deadline === Infinity ? FALLBACK_WAIT_SECONDS : Math.max(0, Math.ceil((deadline - now()) / 1000));
       // waitForTasks syncs the records; a task whose turn a reply replaced comes back running before the deadline, so the next round reads them again.
-      // eslint-disable-next-line no-await-in-loop -- see above
-      await waitForTasks(ctx, pending, options.mode, { waitSeconds: remaining });
+      try {
+        // eslint-disable-next-line no-await-in-loop -- see above
+        await waitForTasks(ctx, pending, options.mode, { waitSeconds: remaining });
+      } catch (error) {
+        // The rows read from disk this round still go out, for the other tasks.
+        failure = error;
+        break;
+      }
       continue;
     }
     // eslint-disable-next-line no-await-in-loop -- polling the record file
@@ -149,6 +157,10 @@ export async function runWait(
     if (settled(results[i].status)) settledIds.push(results[i].task_id);
   }
   console.log(JSON.stringify({ settled: settledIds, results }, null, 2));
+  if (failure !== undefined) {
+    console.error(describeError(failure));
+    return 1;
+  }
   const done = options.mode === 'any' ? results.some((row) => settled(row.status)) : results.every((row) => settled(row.status));
   return done && !results.some((row) => row.status === 'failed') ? 0 : 1;
 }

@@ -171,7 +171,14 @@ export class FakeManus {
       case '/v2/task.listMessages': {
         const state = this.tasks.get(query.task_id);
         if (!state) return notFound();
-        return json(200, { ok: true, task_id: query.task_id, messages: state.events, has_more: false });
+        let messages = state.events;
+        if (query.start_event_id) {
+          const start = messages.findIndex((event) => event.id === query.start_event_id);
+          if (start === -1) return json(404, { ok: false, error: { code: 'not_found', message: 'event not found' }, request_id: 'req' });
+          messages = messages.slice(start);
+        }
+        if (query.order === 'desc') messages = messages.toReversed();
+        return json(200, { ok: true, task_id: query.task_id, messages, has_more: false });
       }
       case '/v2/task.sendMessage': {
         const state = this.tasks.get(String(body?.task_id));

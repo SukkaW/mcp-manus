@@ -281,6 +281,42 @@ describe('commands/wait', () => {
     expect(printed.results[0].summary).toInclude('Turn two.');
   });
 
+  it('names the task whose wait failed and still prints every task', async () => {
+    const fake = new FakeManus();
+    fake.nextScript = ['running'];
+    const paths = resolvePaths(env);
+    const ctx = { config: defaultConfig(), paths, client: new ManusClient({ getApiKey: () => 'test-key', fetch: fake.fetch }), env: {}, clientName: 'claude' as const, clientVersion: null, clientLabel: 'Claude', timers: fakeTimers(Date.now()) };
+    const kept = await createDelegation(ctx, { prompt: 'Kept', target: 'sandbox' }, { waitSeconds: 0 });
+    const broken = await createDelegation(ctx, { prompt: 'Broken', target: 'sandbox' }, { waitSeconds: 0 });
+    await mkdir(path.dirname(paths.configFile), { recursive: true });
+    await writeFile(paths.configFile, '{"version":1}');
+
+    const hooked: typeof fetch = (input, init) => {
+      const url = new URL(new Request(input, init).url);
+      if (url.pathname === '/v2/task.detail' && url.searchParams.get('task_id') === broken.task_id) {
+        return Promise.resolve(Response.json({ ok: false, error: { code: 'invalid_request', message: 'bad task' } }, { status: 400 }));
+      }
+      return fake.fetch(input, init);
+    };
+    const realFetch = fetch;
+    const realError = console.error;
+    const errors: string[] = [];
+    globalThis.fetch = hooked;
+    console.error = (line: string) => {
+      errors.push(line);
+    };
+    output.length = 0;
+    try {
+      expect(await runWait([kept.task_id, broken.task_id], { mode: 'all', timeoutSeconds: 60 }, env)).toEqual(1);
+    } finally {
+      globalThis.fetch = realFetch;
+      console.error = realError;
+    }
+    const printed = JSON.parse(output.join('\n')) as { results: Array<{ task_id: string }> };
+    expect(printed.results.map((row) => row.task_id)).toEqual([kept.task_id, broken.task_id]);
+    expect(errors.at(-1)!).toEqual(`${broken.task_id}: Manus API error invalid_request (HTTP 400): bad task`);
+  });
+
   it('gives up at the timeout with exit 1 and reports the task as still running', async () => {
     await runningTask('task-slow-00000000000', { pid: process.pid, started_at: '2026-10-30T12:00:00+08:00', beat_at: localIsoString(new Date()) });
     let now = Date.now();

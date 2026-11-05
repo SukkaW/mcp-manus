@@ -114,7 +114,7 @@ export function createServer(deps: ServerDeps): McpServer {
     description: 'Wait for one or more running Manus tasks (started with wait_seconds=0, or still running after manus_delegate returned). mode=any returns as soon as one task needs attention. Returns one digest per task in the given order; settled lists the task_ids that are no longer running. This call blocks the session; to keep working meanwhile, invoke `mcp-manus` CLI with `mcp-manus wait <task_id>` in a background shell instead and read its output when it exits.',
     inputSchema: waitInputSchema,
     outputSchema: taskDigestListSchema,
-    annotations: { readOnlyHint: true, openWorldHint: true }
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
   }, (input, ctx) => run('manus_wait', ctx, async (bridge, controls) => digestTasks(
     await waitForTasks(bridge, input.task_ids, input.mode, { ...controls, waitSeconds: waitSeconds(bridge, input.wait_seconds) })
   )));
@@ -123,7 +123,7 @@ export function createServer(deps: ServerDeps): McpServer {
     title: 'Get a Manus task',
     description: 'Current status of a Manus task without waiting, as the digest manus_delegate returns. detail=summary returns the whole result object inline, detail=full also the complete final message. Also refreshes the local record under task_dir.',
     inputSchema: getInputSchema,
-    annotations: { readOnlyHint: true, openWorldHint: true }
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
   }, (input, ctx) => run('manus_get', ctx, async (bridge) => (input.detail === 'digest'
     ? digestTask(await getTask(bridge, input.task_id, 'summary'))
     : getTask(bridge, input.task_id, input.detail))));

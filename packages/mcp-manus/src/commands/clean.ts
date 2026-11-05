@@ -4,6 +4,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { mkdir, rename, stat } from 'node:fs/promises';
 import { removeWorktree } from '../bridge/worktree';
+import type { WorktreeRemoval } from '../bridge/worktree';
 import { resolvePaths } from '../config/paths';
 import type { BridgePaths } from '../config/paths';
 import { defaultExecFile } from '../credentials/exec';
@@ -11,7 +12,7 @@ import type { ExecFile } from '../credentials/exec';
 import { describeError } from '../errors';
 import { TASK_FILES } from '../records/layout';
 import { directorySize, formatBytes } from '../records/size';
-import { listTasks } from '../records/task-record';
+import { listTasks, readTaskRecord, withSyncLock, withTaskLock } from '../records/task-record';
 import type { ListedTask } from '../records/task-record';
 
 const FINISHED = new Set(['completed', 'failed', 'stopped', 'create_failed']);
@@ -64,21 +65,34 @@ export async function cleanTasks(paths: BridgePaths, options: CleanOptions): Pro
       continue;
     }
     try {
-      if (task.record.worktree) {
-        // eslint-disable-next-line no-await-in-loop -- see above
-        const removal = await removeWorktree(task.record.worktree.repo, path.join(task.dir, TASK_FILES.worktree), options.execFile ?? defaultExecFile);
-        if (removal === 'dirty') {
-          candidates.push({ task, bytes, outcome: 'skipped', detail: `worktree has uncommitted changes (${task.record.worktree.repo}, branch ${task.record.worktree.branch})` });
-          continue;
+      // Locked like a sync, so no sync writes into the directory while it moves; a sync since the listing keeps the task.
+      // eslint-disable-next-line no-await-in-loop -- sequential, each may run git
+      candidates.push(await withSyncLock(paths, task.record.short_id, () => withTaskLock(paths, task.record.short_id, async () => {
+        const record = await readTaskRecord(task.dir);
+        if (!FINISHED.has(record.status) || lastActivity({ ...task, record }) >= cutoff) {
+          return { task, bytes, outcome: 'skipped', detail: `updated since it was listed (now ${record.status})` } satisfies CleanCandidate;
         }
-      }
-      // eslint-disable-next-line no-await-in-loop -- see above
-      await mkdir(trashDir, { recursive: true });
-      // eslint-disable-next-line no-await-in-loop -- see above
-      const target = await trashTarget(trashDir, path.basename(task.dir));
-      // eslint-disable-next-line no-await-in-loop -- see above
-      await rename(task.dir, target);
-      candidates.push({ task, bytes, outcome: 'trashed', detail: target });
+        let target: string | undefined;
+        const trash = async () => {
+          await mkdir(trashDir, { recursive: true });
+          target = await trashTarget(trashDir, path.basename(task.dir));
+          await rename(task.dir, target);
+        };
+        if (record.worktree) {
+          let removal: WorktreeRemoval;
+          try {
+            removal = await removeWorktree(record.worktree.repo, path.join(task.dir, TASK_FILES.worktree), trash, options.execFile ?? defaultExecFile);
+          } catch (error) {
+            if (target !== undefined) return { task, bytes, outcome: 'trashed', detail: `${target} (git still lists the worktree: ${describeError(error)})` } satisfies CleanCandidate;
+            throw error;
+          }
+          if (removal === 'dirty') {
+            return { task, bytes, outcome: 'skipped', detail: `worktree has uncommitted changes (${record.worktree.repo}, branch ${record.worktree.branch})` } satisfies CleanCandidate;
+          }
+        }
+        if (target === undefined) await trash();
+        return { task, bytes, outcome: 'trashed', detail: target! } satisfies CleanCandidate;
+      })));
     } catch (error) {
       candidates.push({ task, bytes, outcome: 'failed', detail: describeError(error) });
     }

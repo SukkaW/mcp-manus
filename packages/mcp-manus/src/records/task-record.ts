@@ -194,14 +194,20 @@ export async function listTasks(paths: BridgePaths): Promise<ListedTask[]> {
   return tasks.sort((a, b) => (a.record.created_at < b.record.created_at ? 1 : -1));
 }
 
-export async function readRawEvents(dir: string): Promise<TaskEvent[]> {
-  let text: string;
+async function readRawEventsText(dir: string): Promise<string> {
   try {
-    text = await readFile(path.join(dir, TASK_FILES.rawEvents), 'utf8');
+    return await readFile(path.join(dir, TASK_FILES.rawEvents), 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
     throw error;
   }
+}
+
+export async function readRawEvents(dir: string): Promise<TaskEvent[]> {
+  return parseRawEvents(await readRawEventsText(dir));
+}
+
+function parseRawEvents(text: string): TaskEvent[] {
   const lines = text.split('\n');
   const events: TaskEvent[] = [];
   for (let i = 0, len = lines.length; i < len; i++) {
@@ -217,7 +223,8 @@ export async function readRawEvents(dir: string): Promise<TaskEvent[]> {
 
 /** Appends the events not yet on disk and returns the full ascending list (design D14.4, append-only). */
 export async function mergeNewEvents(dir: string, fetched: readonly TaskEvent[]): Promise<TaskEvent[]> {
-  const stored = await readRawEvents(dir);
+  const text = await readRawEventsText(dir);
+  const stored = parseRawEvents(text);
   const known = new Set<string>();
   for (let i = 0, len = stored.length; i < len; i++) known.add(stored[i].id);
   let lines = '';
@@ -228,7 +235,8 @@ export async function mergeNewEvents(dir: string, fetched: readonly TaskEvent[])
     stored.push(event);
     lines += `${JSON.stringify(event)}\n`;
   }
-  if (lines) await appendFile(path.join(dir, TASK_FILES.rawEvents), lines, { mode: 0o600 });
+  // After a torn write the file ends mid-line; the next event starts its own line, or both would be lost to a sync that reads on from the newest stored one.
+  if (lines) await appendFile(path.join(dir, TASK_FILES.rawEvents), text && !text.endsWith('\n') ? `\n${lines}` : lines, { mode: 0o600 });
   return stored;
 }
 
@@ -330,7 +338,8 @@ const LOCK_STALE_MS = 60000;
 const LOCK_REFRESH_MS = 15000;
 const LOCK_WAIT_MS = 15000;
 const LOCK_POLL_MS = 250;
-const TAKEOVER_STALE_MS = 5000;
+/** As long as a lock's own staleness: a guard holder stalled for less (a slow disk, a paused process) still owns the takeover. */
+const TAKEOVER_STALE_MS = LOCK_STALE_MS;
 
 /** `kill -0` only probes; false once the pid has exited. EPERM means the process exists but may not be signalled (another user, or a sandbox). */
 export function processAlive(pid: number): boolean {
@@ -356,8 +365,8 @@ export class LockTimeoutError extends Error {
 }
 
 /** One writer per task directory, across mcp-manus processes (design D14.7). `waitMs` bounds the wait for another holder. */
-export function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: () => Promise<T>, waitMs = LOCK_WAIT_MS): Promise<T> {
-  return withLock(paths, shortId, `${shortId}.lock`, fn, waitMs);
+export function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: () => Promise<T>, waitMs = LOCK_WAIT_MS, signal?: AbortSignal): Promise<T> {
+  return withLock(paths, shortId, `${shortId}.lock`, fn, waitMs, signal);
 }
 
 /**
@@ -365,8 +374,8 @@ export function withTaskLock<T>(paths: BridgePaths, shortId: string, fn: () => P
  * stay in order, and two syncs never download the same file. Writers that only touch the record take
  * the task lock alone, so they are not held up by downloads.
  */
-export function withSyncLock<T>(paths: BridgePaths, shortId: string, fn: () => Promise<T>, waitMs = LOCK_WAIT_MS): Promise<T> {
-  return withLock(paths, shortId, `${shortId}.sync.lock`, fn, waitMs);
+export function withSyncLock<T>(paths: BridgePaths, shortId: string, fn: () => Promise<T>, waitMs = LOCK_WAIT_MS, signal?: AbortSignal): Promise<T> {
+  return withLock(paths, shortId, `${shortId}.sync.lock`, fn, waitMs, signal);
 }
 
 /** Whether the lock was left behind by a dead process; undefined once it is gone. */
@@ -406,7 +415,8 @@ async function removeStaleLock(lock: string, ownerFile: string): Promise<boolean
   }
 }
 
-async function withLock<T>(paths: BridgePaths, shortId: string, name: string, fn: () => Promise<T>, waitMs: number): Promise<T> {
+/** `signal` ends the wait early, as a LockTimeoutError. */
+async function withLock<T>(paths: BridgePaths, shortId: string, name: string, fn: () => Promise<T>, waitMs: number, signal?: AbortSignal): Promise<T> {
   const dir = locksDir(paths);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const lock = path.join(dir, name);
@@ -432,7 +442,7 @@ async function withLock<T>(paths: BridgePaths, shortId: string, name: string, fn
     if (stale === undefined) continue;
     // eslint-disable-next-line no-await-in-loop -- lock acquisition loop
     if (stale && await removeStaleLock(lock, ownerFile)) continue;
-    if (Date.now() - started > waitMs) {
+    if (signal?.aborted || Date.now() - started > waitMs) {
       throw new LockTimeoutError(`Task ${shortId} is being updated by another mcp-manus process; try again in a moment.`);
     }
     // eslint-disable-next-line no-await-in-loop -- lock acquisition loop

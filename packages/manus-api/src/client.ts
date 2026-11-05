@@ -76,7 +76,9 @@ interface RequestInit {
   query?: Query,
   body?: unknown,
   /** Run this request through `pollQueue`. */
-  poll?: boolean
+  poll?: boolean,
+  /** Ends the request, its retries and the waits between them. */
+  signal?: AbortSignal
 }
 
 const MAX_RATE_LIMIT_RETRIES = 5;
@@ -170,16 +172,16 @@ export class ManusClient {
     return this.post<CreateTaskResponse>('/v2/task.create', body);
   }
 
-  taskDetail(taskId: string) {
-    return this.get<TaskDetailResponse>('/v2/task.detail', { task_id: taskId }, true);
+  taskDetail(taskId: string, signal?: AbortSignal) {
+    return this.get<TaskDetailResponse>('/v2/task.detail', { task_id: taskId }, true, signal);
   }
 
   taskList(params: ListTasksParams = {}) {
     return this.get<ListTasksResponse>('/v2/task.list', params);
   }
 
-  taskListMessages(params: ListMessagesParams) {
-    return this.get<ListMessagesResponse>('/v2/task.listMessages', params, true);
+  taskListMessages(params: ListMessagesParams, signal?: AbortSignal) {
+    return this.get<ListMessagesResponse>('/v2/task.listMessages', params, true, signal);
   }
 
   taskSendMessage(body: SendMessageRequest) {
@@ -207,8 +209,8 @@ export class ManusClient {
     return this.get<FileDetailResponse>('/v2/file.detail', { file_id: fileId });
   }
 
-  artifactList(params: ListArtifactsParams = {}) {
-    return this.get<ListArtifactsResponse>('/v2/artifact.list', params);
+  artifactList(params: ListArtifactsParams = {}, signal?: AbortSignal) {
+    return this.get<ListArtifactsResponse>('/v2/artifact.list', params, false, signal);
   }
 
   connectorList() {
@@ -250,8 +252,8 @@ export class ManusClient {
     }
   }
 
-  private get<T>(endpoint: string, query?: Query, poll = false) {
-    return this.request<T>('GET', endpoint, { query, poll });
+  private get<T>(endpoint: string, query?: Query, poll = false, signal?: AbortSignal) {
+    return this.request<T>('GET', endpoint, { query, poll, signal });
   }
 
   private post<T>(endpoint: string, body: unknown) {
@@ -263,7 +265,9 @@ export class ManusClient {
    * Reading a clone buffers the original through the tee; rebuilding a `Response` would reject statuses `fetch` accepts.
    */
   private readonly send: typeof globalThis.fetch = async (input, init) => {
-    const res = await this.fetch(input, { ...init, signal: AbortSignal.timeout(this.timeoutMs) });
+    // ky carries the caller's signal on the Request; an init signal would replace it.
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    const res = await this.fetch(input, { ...init, signal: input instanceof Request ? AbortSignal.any([timeout, input.signal]) : timeout });
     if (res.body) await res.clone().arrayBuffer();
     return res;
   };
@@ -282,6 +286,7 @@ export class ManusClient {
         headers: { 'x-manus-api-key': apiKey },
         searchParams: init.query as SearchParamsOption,
         json: init.body,
+        signal: init.signal,
         fetch: pollQueue && init.poll ? (input, options) => pollQueue.add(() => this.send(input, options)) : this.send,
         retry: {
           shouldRetry({ error }) {

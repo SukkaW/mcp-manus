@@ -13,6 +13,9 @@ export const NOT_FOUND_GRACE_MS = 30000;
 /** `task.detail` failing with a network error or 5xx keeps the wait going for this long before the error surfaces. */
 export const OUTAGE_GRACE_MS = 120000;
 const PROGRESS_EVERY_MS = 20000;
+/** How long a read may run past the deadline, for one that starts at or near it. The call's later steps are bounded from the deadline as well. */
+export const DEADLINE_READ_MS = 10000;
+const MAX_TIMER_MS = (2 ** 31) - 1;
 
 export interface WaitForTaskOptions {
   client: Pick<ManusClient, 'taskDetail'>,
@@ -27,7 +30,7 @@ export interface WaitForTaskOptions {
    * moment between `running` and `stopped` (P2 smoke test). Unconfirmed waiting is accepted
    * after the grace period.
    */
-  confirmWaiting?: () => Promise<boolean>,
+  confirmWaiting?: (signal: AbortSignal) => Promise<boolean>,
   startedAt?: number,
   signal?: AbortSignal,
   onProgress?: (task: Task | undefined, elapsedMs: number) => void | Promise<void>,
@@ -69,9 +72,12 @@ export async function waitForTask(options: WaitForTaskOptions): Promise<WaitOutc
     // Only a fresh read is judged below: re-judging the last task seen while polls fail would let the
     // stale-terminal grace accept a stopped that predates the outage.
     let fresh: Task | undefined;
+    // A read that hangs ends at the deadline, so the call's time stays bounded; it then counts as an outage.
+    const read = AbortSignal.timeout(Math.min(Math.max(options.deadline - now(), DEADLINE_READ_MS), MAX_TIMER_MS));
+    const readSignal = options.signal ? AbortSignal.any([read, options.signal]) : read;
     try {
       // eslint-disable-next-line no-await-in-loop -- polling loop
-      fresh = (await options.client.taskDetail(options.taskId)).task;
+      fresh = (await options.client.taskDetail(options.taskId, readSignal)).task;
       task = fresh;
       failingSince = undefined;
     } catch (error) {
@@ -91,7 +97,10 @@ export async function waitForTask(options: WaitForTaskOptions): Promise<WaitOutc
         if (trustworthy && fresh.status === 'waiting' && options.confirmWaiting) {
           waitingSince ??= now();
           // eslint-disable-next-line no-await-in-loop -- polling loop
-          trustworthy = (await options.confirmWaiting()) || now() - waitingSince >= STALE_TERMINAL_GRACE_MS;
+          trustworthy = (await options.confirmWaiting(readSignal).catch((error: unknown) => {
+            if (readSignal.aborted) return false;
+            throw error;
+          })) || now() - waitingSince >= STALE_TERMINAL_GRACE_MS;
         }
         if (trustworthy) return { task: fresh, settled: true, aborted: false };
       }

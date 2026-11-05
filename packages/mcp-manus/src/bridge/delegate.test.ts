@@ -1,6 +1,6 @@
 import { execFile as execFileCb } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -12,10 +12,10 @@ import { ManusClient } from 'manus-api';
 import { DEFAULT_ENVELOPE, FAKE_STORAGE, FakeManus, fakeTimers } from '../../test/fake-manus';
 import { defaultConfig } from '../config/config';
 import { resolvePaths } from '../config/paths';
-import { BridgeError, createDelegation, deleteTask, digestTask, digestTasks, downloadTask, getTask, replyToTask, SKIP_ACTION_MESSAGE, startReply, stopTask, confirmTask, waitForTasks } from './delegate';
+import { BridgeError, createDelegation, deleteTask, digestTask, digestTasks, downloadTask, getTask, loadTask, replyToTask, SKIP_ACTION_MESSAGE, startReply, stopTask, confirmTask, SyncTimeoutError, syncTask, waitForTasks } from './delegate';
 import type { BridgeContext } from './delegate';
 import { locksDir, TASK_FILES } from '../records/layout';
-import { currentTurn, readTaskRecord } from '../records/task-record';
+import { currentTurn, LockTimeoutError, readTaskRecord, withTaskLock } from '../records/task-record';
 
 const DEVICE_ID = '8106ee70-0000-0000-0000-000000000000';
 const execFile = promisify(execFileCb);
@@ -178,6 +178,8 @@ describe('bridge/delegate', () => {
     await rejects(createDelegation(ctx, { prompt: 'x', working_directory: path.join(root, 'missing') }, { waitSeconds: 0 }), 'does not exist');
     const deep = { type: 'object', properties: { a: { type: 'object', properties: { b: { type: 'object', properties: { c: { type: 'object', properties: { d: { type: 'array', items: { type: 'string' } } } } } } } } } };
     await rejects(createDelegation(ctx, { prompt: 'x', target: 'sandbox', output_schema: deep }, { waitSeconds: 0 }), 'nests 5 levels');
+    const cyclic = { type: 'object', properties: { a: { $ref: '#/$defs/node' } }, $defs: { node: { type: 'object', properties: { next: { $ref: '#/$defs/node' } } } } };
+    await rejects(createDelegation(ctx, { prompt: 'x', target: 'sandbox', output_schema: cyclic }, { waitSeconds: 0 }), 'nests without limit');
     await rejects(createDelegation(createContext(root, fake, { deviceId: null }), { prompt: 'x' }, { waitSeconds: 0 }), 'No device_id');
     expect(fake.requests.length).toEqual(0);
   });
@@ -430,6 +432,71 @@ describe('bridge/delegate', () => {
     const second = await replyToTask(ctx, { task_id: first.task_id, message: 'Add notes' }, { waitSeconds: 600 });
     expect(second.artifacts.map((artifact) => artifact.name)).toEqual(['turn2.md']);
     expect(await readFile(second.artifacts[0].local_path!, 'utf8')).toEqual('two');
+  });
+
+  it('reads only the events from the newest one on disk, and all of them when Manus does not know it', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    const first = await createDelegation(ctx, { prompt: 'Events', target: 'sandbox' }, { waitSeconds: 600 });
+    const lists = () => {
+      const starts: Array<string | null> = [];
+      for (let i = 0, len = fake.requests.length; i < len; i++) {
+        const { pathname, query } = fake.requests[i];
+        if (pathname === '/v2/task.listMessages') starts.push('start_event_id' in query ? query.start_event_id : null);
+      }
+      return starts;
+    };
+
+    const before = lists().length;
+    await getTask(ctx, first.task_id, 'summary');
+    expect(lists().slice(before)).toEqual([fake.state(first.task_id).events.at(-1)!.id]);
+
+    const unknown = fake.event('status_update', { status_update: { agent_status: 'stopped' } });
+    await appendFile(path.join(first.task_dir, TASK_FILES.rawEvents), `${JSON.stringify(unknown)}\n`);
+    const retried = lists().length;
+    expect((await getTask(ctx, first.task_id, 'summary')).status).toEqual('completed');
+    expect(lists().slice(retried)).toEqual([unknown.id, null]);
+  });
+
+  it('shows no earlier turn\'s answer on a running result read from disk', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    const first = await createDelegation(ctx, { prompt: 'First turn', target: 'sandbox' }, { waitSeconds: 600 });
+    expect(first.summary).toEqual('Finished.');
+
+    await startReply(ctx, { task_id: first.task_id, message: 'Second turn' });
+    fake.script(first.task_id, ['running']);
+    const [running] = await waitForTasks(ctx, [first.task_id], 'any', { waitSeconds: 0 });
+    expect(running.status).toEqual('running');
+    expect(running.summary).toEqual('Manus is running.');
+    expect(running.changed_files).toEqual([]);
+  });
+
+  it('cuts manus_download off with the call\'s download signal', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    fake.nextFinish = { envelope: DEFAULT_ENVELOPE, text: 'Done.', attachments: [fake.artifact('late.md', 'x')] };
+    const first = await createDelegation(ctx, { prompt: 'Local files', target: 'local' }, { waitSeconds: 600 });
+    const result = await syncTask(ctx, await loadTask(ctx, first.task_id), { fetchEvents: true, download: {}, downloadSignal: AbortSignal.abort() });
+    expect(result.notes).toInclude('late.md was not downloaded within this call; call manus_download again.');
+  });
+
+  it('keeps a task lock timeout after the call\'s time ran out a lock timeout', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    const first = await createDelegation(ctx, { prompt: 'Busy', target: 'sandbox' }, { waitSeconds: 600 });
+    const loaded = await loadTask(ctx, first.task_id);
+    const running = { ...fake.state(first.task_id).task, status: 'running' as const };
+    await withTaskLock(ctx.paths, loaded.record.short_id, async () => {
+      await expect(syncTask(ctx, loaded, { task: running, fetchEvents: false, lockWaitMs: 100, signal: AbortSignal.abort() })).toBeRejectedWith(LockTimeoutError);
+    });
+  });
+
+  it('fails a sync that runs out of the call\'s time with a SyncTimeoutError naming the task', async () => {
+    const fake = new FakeManus();
+    const ctx = createContext(root, fake);
+    const first = await createDelegation(ctx, { prompt: 'Slow', target: 'sandbox' }, { waitSeconds: 600 });
+    await expect(syncTask(ctx, await loadTask(ctx, first.task_id), { fetchEvents: true, signal: AbortSignal.abort() })).toBeRejectedWith(SyncTimeoutError, first.task_id);
   });
 
   it('counts the time spent before the wait, such as uploads, against wait_seconds', async () => {

@@ -5,8 +5,8 @@ import { appendArrayInPlace } from 'foxts/append-array-in-place';
 import { finalAssistantMessage, ManusApiError, outputAttachments, parseAgentProfile, pendingWaiting, structuredOutput } from 'manus-api';
 import type { CreateTaskRequest, ListMessagesResponse, ManusClient, Message, ParsedAgentProfile, Task, TaskEvent } from 'manus-api';
 import { resolveAgentProfile } from '../agent-profile';
-import { resolveDeviceId } from '../config/config';
-import { BridgeError } from '../errors';
+import { MAX_WAIT_SECONDS, resolveDeviceId } from '../config/config';
+import { BridgeError, describeError } from '../errors';
 import type { BridgeConfig } from '../config/config';
 import { PACKAGE_VERSION } from '../guidance';
 import type { BridgePaths } from '../config/paths';
@@ -29,7 +29,7 @@ import type { DownloadOutcome, DownloadRequest } from './downloads';
 import { buildEnvelopeSchema, MAX_RESULT_SCHEMA_DEPTH, parseEnvelope, schemaDepth } from './envelope';
 import type { Envelope } from './envelope';
 import type { ConfirmInput, DelegateInput, DownloadInput, ReplyInput } from './params';
-import { isActive, STALE_TERMINAL_GRACE_MS, trustsTerminal, waitForTask } from './poll';
+import { DEADLINE_READ_MS, isActive, STALE_TERMINAL_GRACE_MS, trustsTerminal, waitForTask } from './poll';
 import type { WaitForTaskOptions, WaitOutcome } from './poll';
 import { capResult, digestOf, nextHint } from './result';
 import type { BridgeResult, Pending, TaskDigest } from './result';
@@ -69,6 +69,8 @@ export const SKIP_ACTION_MESSAGE = 'Skip this action and continue.';
 const STOP_WAIT_SECONDS = 30;
 /** MAX_WAIT_SECONDS leaves a minute under the Codex tool timeout; downloads after the wait get half of it, the writes and locks the rest. */
 const DOWNLOAD_GRACE_MS = 30000;
+/** The sync lock wait and API reads of a call without a wait of its own. */
+const SYNC_BUDGET_MS = 30000;
 const MAX_TIMER_MS = (2 ** 31) - 1;
 const LIST_PAGE_SIZE = 100;
 const FIRST_LINE = /^[^\n]*/;
@@ -139,16 +141,37 @@ async function resolveDirectory(dir: string, name: string): Promise<string> {
   throw new BridgeError(`${name} is not a directory: ${dir}`);
 }
 
-async function fetchAllEvents(client: ManusClient, taskId: string): Promise<TaskEvent[]> {
+/** `startEventId` is inclusive and cannot be combined with `cursor`, so only the first page carries it. */
+async function fetchAllEvents(client: ManusClient, taskId: string, signal?: AbortSignal, startEventId?: string): Promise<TaskEvent[]> {
   const events: TaskEvent[] = [];
   let cursor: string | undefined;
   for (;;) {
     // eslint-disable-next-line no-await-in-loop -- cursor pagination
-    const page: ListMessagesResponse = await client.taskListMessages({ task_id: taskId, order: 'asc', verbose: true, limit: LIST_PAGE_SIZE, cursor });
+    const page: ListMessagesResponse = await client.taskListMessages({ task_id: taskId, order: 'asc', verbose: true, limit: LIST_PAGE_SIZE, cursor, start_event_id: cursor ? undefined : startEventId }, signal);
     for (let i = 0, len = page.messages.length; i < len; i++) events.push(page.messages[i]);
     if (!page.has_more || !page.next_cursor) return events;
     cursor = page.next_cursor;
   }
+}
+
+/** The events on disk plus those from the newest one on, instead of the whole history again; all of it when Manus does not know that event. */
+async function fetchNewEvents(client: ManusClient, taskId: string, dir: string, signal?: AbortSignal): Promise<TaskEvent[]> {
+  const stored = await readRawEvents(dir);
+  const newest = stored.at(-1)?.id;
+  if (newest === undefined) return fetchAllEvents(client, taskId, signal);
+  let fetched: TaskEvent[];
+  try {
+    fetched = await fetchAllEvents(client, taskId, signal, newest);
+  } catch (error) {
+    if (!(error instanceof ManusApiError) || (error.status !== 400 && error.status !== 404)) throw error;
+    return fetchAllEvents(client, taskId, signal);
+  }
+  const known = new Set<string>();
+  for (let i = 0, len = stored.length; i < len; i++) known.add(stored[i].id);
+  for (let i = 0, len = fetched.length; i < len; i++) {
+    if (!known.has(fetched[i].id)) stored.push(fetched[i]);
+  }
+  return stored;
 }
 
 export interface LoadedTask {
@@ -170,8 +193,10 @@ export async function loadTask(ctx: BridgeContext, taskId: string): Promise<Load
 }
 
 /** A real waiting state comes with a `status_update` event; `task.detail` alone also says `waiting` for a moment before `stopped`. */
-export async function waitingConfirmed(ctx: BridgeContext, taskId: string): Promise<boolean> {
-  return pendingWaiting(await fetchAllEvents(ctx.client, taskId)) !== undefined;
+export async function waitingConfirmed(ctx: BridgeContext, taskId: string, signal?: AbortSignal): Promise<boolean> {
+  // The newest page is enough: only the latest status_update counts.
+  const page = await ctx.client.taskListMessages({ task_id: taskId, order: 'desc', limit: LIST_PAGE_SIZE }, signal);
+  return pendingWaiting(page.messages.toReversed()) !== undefined;
 }
 
 /** Shown when `task.detail` stays `waiting` without any event explaining why. */
@@ -218,23 +243,30 @@ interface BuiltResult {
   finalText: string | undefined
 }
 
-function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: Task, allEvents: readonly TaskEvent[], full: boolean): BuiltResult {
-  const events = currentTurnEvents(allEvents);
-  const notes: string[] = [];
-  const extracted = structuredOutput(events);
-  const envelope = extracted?.success ? parseEnvelope(extracted.value) : undefined;
-  if (extracted && !extracted.success) {
-    notes.push(`Structured output extraction failed${extracted.error ? `: ${extracted.error}` : ''}; summary falls back to the final message.`);
-  } else if (extracted && !envelope) {
-    notes.push('Structured output did not match the bridge schema; summary falls back to the final message.');
-  }
+/** `fresh`: `allEvents` came from the API in this sync, not only from disk. */
+function buildResult(ctx: BridgeContext, dir: string, record: TaskRecord, task: Task, allEvents: readonly TaskEvent[], full: boolean, fresh: boolean): BuiltResult {
+  const turnEvents = currentTurnEvents(allEvents);
+  const turnExtracted = structuredOutput(turnEvents);
+  const turnEnvelope = turnExtracted?.success ? parseEnvelope(turnExtracted.value) : undefined;
 
   const turn = currentTurn(record);
   const turnElapsedMs = clock(ctx) - Date.parse(turn.started_at);
   // Right after sendMessage `task.detail` still shows the previous turn's stopped (P0 T11), and after confirmAction its waiting; a sync without the wait loop sees them too.
   const status = turn.n > 1 && !isActive(task) && !trustsTerminal(task, turn.seen_running, turnElapsedMs)
     ? 'running'
-    : deriveStatus(task, events, envelope, turnElapsedMs);
+    : deriveStatus(task, turnEvents, turnEnvelope, turnElapsedMs);
+
+  // Events on disk end at the last read, which may predate a turn opened since: a running turn would show the previous turn's answer.
+  const stale = status === 'running' && !fresh;
+  const events = stale ? [] : turnEvents;
+  const extracted = stale ? undefined : turnExtracted;
+  const envelope = stale ? undefined : turnEnvelope;
+  const notes: string[] = [];
+  if (extracted && !extracted.success) {
+    notes.push(`Structured output extraction failed${extracted.error ? `: ${extracted.error}` : ''}; summary falls back to the final message.`);
+  } else if (extracted && !envelope) {
+    notes.push('Structured output did not match the bridge schema; summary falls back to the final message.');
+  }
   const actual = parseAgentProfile(task.agent_profile);
   if (actual && actual.agent_profile !== record.agent_profile.requested) {
     notes.push(`Manus ran with the ${actual.agent_profile} profile instead of the requested ${record.agent_profile.requested}.`);
@@ -299,17 +331,43 @@ interface SyncOptions {
   /** How long to wait for another holder of the task lock. */
   lockWaitMs?: number,
   /** Ends automatic downloads that would keep a tool call past its time. */
-  downloadSignal?: AbortSignal
+  downloadSignal?: AbortSignal,
+  /** Ends the sync lock wait and the API reads that would keep a tool call past its time; the sync then fails with a SyncTimeoutError. */
+  signal?: AbortSignal
+}
+
+/** A sync that ran out of the call's time. The task itself is unaffected. */
+export class SyncTimeoutError extends BridgeError {
+  override readonly name = 'SyncTimeoutError';
+  constructor(taskId: string, options?: ErrorOptions) {
+    super(`Task ${taskId} could not be synced within this call's time: Manus answered slowly or another sync held the task. The task is unaffected; read it again with manus_get.`, options);
+  }
 }
 
 /** Refreshes the record from the API and writes the report files once the task is no longer running (design D14.6). */
 export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: SyncOptions): Promise<BridgeResult> {
-  const { dir } = loaded;
   const taskId = loaded.record.task_id;
   if (!taskId) throw new BridgeError(`Task record ${loaded.record.short_id} has no task_id (status ${loaded.record.status}).`);
 
   // The API reads and downloads run under the sync lock only; the task lock is taken just for the write, so replies are not held up.
+  const progress = { locked: false };
+  try {
+    return await syncUnderLock(ctx, loaded, taskId, options, progress);
+  } catch (error) {
+    // The signal cuts the sync lock wait; a lock timeout once inside (the task lock) is not the call's time running out.
+    if (!progress.locked && error instanceof LockTimeoutError && options.signal?.aborted) throw new SyncTimeoutError(taskId, { cause: error });
+    throw error;
+  }
+}
+
+function syncUnderLock(ctx: BridgeContext, loaded: LoadedTask, taskId: string, options: SyncOptions, progress: { locked: boolean }): Promise<BridgeResult> {
+  const { dir } = loaded;
+  /** A read the signal cut short; other failures stay what they are. */
+  const read = <T>(pending: Promise<T>): Promise<T> => pending.catch((error: unknown) => {
+    throw options.signal?.aborted ? new SyncTimeoutError(taskId, { cause: error }) : error;
+  });
   return withSyncLock(ctx.paths, loaded.record.short_id, async () => {
+    progress.locked = true;
     for (;;) {
       // Other calls may have written the record since `loaded` was read: a newer sync, or a reply that opened a turn.
       // eslint-disable-next-line no-await-in-loop -- runs again only when a reply opened a turn during this sync
@@ -319,13 +377,13 @@ export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: 
       // A sync that ran since the caller loaded the record may have written a newer read than the caller's.
       const reuse = sameTurn && !syncedSince(loaded.record, snapshot);
       // eslint-disable-next-line no-await-in-loop -- see above
-      const task = (reuse ? options.task : undefined) ?? (await ctx.client.taskDetail(taskId)).task;
+      const task = (reuse ? options.task : undefined) ?? (await read(ctx.client.taskDetail(taskId, options.signal))).task;
       // eslint-disable-next-line no-await-in-loop -- see above
-      const fetched = options.fetchEvents || !isActive(task) ? await fetchAllEvents(ctx.client, taskId) : undefined;
+      const fetched = options.fetchEvents || !isActive(task) ? await read(fetchNewEvents(ctx.client, taskId, dir, options.signal)) : undefined;
       let downloaded: DownloadOutcome | undefined;
       if (options.download) {
         // eslint-disable-next-line no-await-in-loop -- see above
-        downloaded = await downloadArtifacts(ctx.client, dir, snapshot, fetched ?? await readRawEvents(dir), options.download);
+        downloaded = await downloadArtifacts(ctx.client, dir, snapshot, fetched ?? await readRawEvents(dir), { ...options.download, signal: options.downloadSignal });
       } else if (!isActive(task) && snapshot.target === 'sandbox') {
         // eslint-disable-next-line no-await-in-loop -- see above
         downloaded = await autoDownload(ctx.client, dir, snapshot, currentTurnEvents(fetched ?? await readRawEvents(dir)), ctx.config.limits.auto_download_max_mb, options.downloadSignal);
@@ -342,7 +400,7 @@ export async function syncTask(ctx: BridgeContext, loaded: LoadedTask, options: 
       }
       if (result) return result;
     }
-  }, options.lockWaitMs);
+  }, options.lockWaitMs, options.signal);
 }
 
 /** `last_synced_at` has whole seconds, so the other fields a sync rewrites are compared too. */
@@ -365,8 +423,14 @@ async function syncOrPeek(ctx: BridgeContext, loaded: LoadedTask, options: SyncO
   }
   const record = await readTaskRecord(loaded.dir);
   const taskId = record.task_id!;
-  const { task } = await ctx.client.taskDetail(taskId);
-  const built = buildResult(ctx, loaded.dir, record, task, await fetchAllEvents(ctx.client, taskId), false);
+  let built: BuiltResult;
+  try {
+    const { task } = await ctx.client.taskDetail(taskId, options.signal);
+    built = buildResult(ctx, loaded.dir, record, task, await fetchAllEvents(ctx.client, taskId, options.signal), false, true);
+  } catch (error) {
+    if (options.signal?.aborted) throw new SyncTimeoutError(taskId, { cause: error });
+    throw error;
+  }
   built.result.notes.push('Another mcp-manus call is syncing this task, so result.json and the downloaded files are not written yet; wait with manus_wait or `mcp-manus wait <task_id>` for the full result.');
   peeked.add(built.result);
   return built.result;
@@ -405,7 +469,7 @@ async function writeSync(ctx: BridgeContext, loaded: LoadedTask, snapshot: TaskR
     appendArrayInPlace(notes, reads.downloaded.notes);
   }
 
-  const built = buildResult(ctx, dir, record, task, events, options.full === true);
+  const built = buildResult(ctx, dir, record, task, events, options.full === true, reads.fetched !== undefined);
   // `complete` shares this array.
   appendArrayInPlace(built.result.notes, notes);
 
@@ -440,6 +504,15 @@ function downloadSignal(ctx: BridgeContext, deadline: number): AbortSignal {
   return left <= 0 ? AbortSignal.abort() : AbortSignal.timeout(Math.min(left, MAX_TIMER_MS));
 }
 
+/**
+ * The sync lock wait and API reads after a wait end with the download grace, or `DEADLINE_READ_MS` from now when the
+ * wait ran later than that. With the wait's last read (at most `DEADLINE_READ_MS` past the deadline) and a task lock
+ * wait it keeps an 840 s wait under Codex's 900 s tool timeout.
+ */
+function syncSignal(ctx: BridgeContext, deadline: number): AbortSignal {
+  return AbortSignal.timeout(Math.min(Math.max(deadline + DOWNLOAD_GRACE_MS - clock(ctx), DEADLINE_READ_MS), MAX_TIMER_MS));
+}
+
 async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: WaitAndSyncOptions): Promise<BridgeResult> {
   const taskId = loaded.record.task_id!;
   const deadline = options.startedAt + options.waitSeconds * 1000;
@@ -451,14 +524,14 @@ async function waitAndSync(ctx: BridgeContext, loaded: LoadedTask, options: Wait
       taskId,
       deadline,
       requireRunningFirst: options.requireRunningFirst,
-      confirmWaiting: () => waitingConfirmed(ctx, taskId),
+      confirmWaiting: (signal) => waitingConfirmed(ctx, taskId, signal),
       signal: options.signal,
       onProgress: options.onProgress
         ? (current, elapsedMs) => options.onProgress!(`${current?.status ?? 'starting'} for ${Math.round(elapsedMs / 1000)} s`)
         : undefined
     }));
   }
-  const result = await syncOrPeek(ctx, loaded, { ...sync, downloadSignal: downloadSignal(ctx, deadline) });
+  const result = await syncOrPeek(ctx, loaded, { ...sync, downloadSignal: downloadSignal(ctx, deadline), signal: syncSignal(ctx, deadline) });
   if (result.status === 'running') ctx.follow?.(ctx, loaded);
   return result;
 }
@@ -480,8 +553,9 @@ export async function startDelegation(ctx: BridgeContext, input: DelegateInput):
   if (isolation === 'worktree' && (target !== 'local' || input.working_directory === undefined)) {
     throw new BridgeError('isolation=worktree needs target=local and a working_directory inside a git repository.');
   }
-  if (input.output_schema && schemaDepth(input.output_schema) > MAX_RESULT_SCHEMA_DEPTH) {
-    throw new BridgeError(`output_schema nests ${schemaDepth(input.output_schema)} levels; at most ${MAX_RESULT_SCHEMA_DEPTH} are allowed because the bridge wraps it in one more object.`);
+  const depth = input.output_schema ? schemaDepth(input.output_schema) : 0;
+  if (depth > MAX_RESULT_SCHEMA_DEPTH) {
+    throw new BridgeError(`output_schema ${Number.isFinite(depth) ? `nests ${depth} levels` : 'refers back to itself through $ref, so it nests without limit'}; at most ${MAX_RESULT_SCHEMA_DEPTH} are allowed because the bridge wraps it in one more object.`);
   }
   const providedDirectory = input.working_directory === undefined ? null : await resolveDirectory(input.working_directory, 'working_directory');
   const repo = isolation === 'worktree' ? await repoRoot(providedDirectory!, ctx.execFile) : null;
@@ -598,14 +672,19 @@ export async function createDelegation(ctx: BridgeContext, input: DelegateInput,
   return waitAndSync(ctx, started.loaded, { ...controls, requireRunningFirst: false, startedAt });
 }
 
+/** For a call with no wait of its own: the sync budget for its reads, and downloads that end where a longest wait's would, within a client's tool timeout. */
+export function callLimits(ctx: BridgeContext): Pick<SyncOptions, 'signal' | 'downloadSignal'> {
+  return { signal: AbortSignal.timeout(SYNC_BUDGET_MS), downloadSignal: downloadSignal(ctx, clock(ctx) + (MAX_WAIT_SECONDS * 1000)) };
+}
+
 export async function getTask(ctx: BridgeContext, taskId: string, detail: 'summary' | 'full'): Promise<BridgeResult> {
-  return syncTask(ctx, await loadTask(ctx, taskId), { fetchEvents: true, full: detail === 'full' });
+  return syncTask(ctx, await loadTask(ctx, taskId), { fetchEvents: true, full: detail === 'full', ...callLimits(ctx) });
 }
 
 export async function downloadTask(ctx: BridgeContext, input: DownloadInput): Promise<BridgeResult> {
   const loaded = await loadTask(ctx, input.task_id);
   const destDir = input.dest_dir === undefined ? undefined : await resolveDirectory(input.dest_dir, 'dest_dir');
-  const result = await syncTask(ctx, loaded, { fetchEvents: true, download: { names: input.names, destDir } });
+  const result = await syncTask(ctx, loaded, { fetchEvents: true, download: { names: input.names, destDir }, ...callLimits(ctx) });
   await audit(ctx, 'download', loaded.record);
   return result;
 }
@@ -638,7 +717,7 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
         taskId: entry.record.task_id!,
         deadline,
         ...staleTurnWait(entry.record, clock(ctx)),
-        confirmWaiting: () => waitingConfirmed(ctx, entry.record.task_id!),
+        confirmWaiting: (signal) => waitingConfirmed(ctx, entry.record.task_id!, signal),
         signal: stopOthers.signal,
         onProgress: controls.onProgress
           ? (current, elapsedMs) => controls.onProgress!(`${entry.record.task_id}: ${current?.status ?? 'unknown'} for ${Math.round(elapsedMs / 1000)} s`)
@@ -646,12 +725,13 @@ export async function waitForTasks(ctx: BridgeContext, taskIds: readonly string[
       }).catch((error: unknown) => {
         // The call fails with this error; the other loops would keep polling until the deadline.
         stopOthers.abort();
-        throw error;
+        throw new BridgeError(`${entry.record.task_id}: ${describeError(error)}`, { cause: error });
       });
       if (mode === 'any' && outcome.settled) stopOthers.abort();
       return outcome;
     }));
-    const results = await Promise.all(loaded.map((entry, i) => syncOrPeek(ctx, entry, { ...outcomeSync(outcomes[i]), downloadSignal: downloadSignal(ctx, deadline) })));
+    const signal = syncSignal(ctx, deadline);
+    const results = await Promise.all(loaded.map((entry, i) => syncOrPeek(ctx, entry, { ...outcomeSync(outcomes[i]), downloadSignal: downloadSignal(ctx, deadline), signal })));
     for (let i = 0, len = results.length; i < len; i++) {
       if (results[i].status === 'running') ctx.follow?.(ctx, loaded[i]);
     }

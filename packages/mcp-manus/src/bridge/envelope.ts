@@ -1,3 +1,5 @@
+import { appendArrayInPlace } from 'foxts/append-array-in-place';
+import { castArray } from 'foxts/cast-array';
 import { z } from 'zod';
 
 /**
@@ -78,28 +80,53 @@ export function parseEnvelope(value: unknown): Envelope | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
-/** Nesting depth of objects and arrays in a JSON Schema, counting the root object as 1. */
-export function schemaDepth(schema: unknown): number {
+/** The schema a local `$ref` (`#`, `#/$defs/x`) points to; undefined for any other reference. */
+function resolveRef(root: unknown, ref: string): unknown {
+  if (ref[0] !== '#') return undefined;
+  let node = root;
+  const tokens = ref.slice(1).split('/').slice(1);
+  for (let i = 0, len = tokens.length; i < len; i++) {
+    if (node === null || typeof node !== 'object') return undefined;
+    node = (node as Record<string, unknown>)[decodeURIComponent(tokens[i]).replaceAll('~1', '/').replaceAll('~0', '~')];
+  }
+  return node;
+}
+
+const SUBSCHEMA_LISTS = ['anyOf', 'oneOf', 'allOf', 'prefixItems'] as const;
+const SUBSCHEMAS = ['additionalProperties', 'not', 'if', 'then', 'else', 'contains'] as const;
+const SUBSCHEMA_MAPS = ['properties', 'patternProperties', 'dependentSchemas'] as const;
+
+/**
+ * Nesting depth of objects and arrays in a JSON Schema, counting the root object as 1. Every keyword that nests a
+ * schema counts; a local `$ref` counts as the schema it points to, and one that refers back to itself has no limit (Infinity).
+ */
+export function schemaDepth(schema: unknown, root: unknown = schema, refs: ReadonlySet<string> = new Set()): number {
   if (schema === null || typeof schema !== 'object') return 0;
   const node = schema as Record<string, unknown>;
+  const children: unknown[] = [];
+  if (node.items !== undefined) appendArrayInPlace(children, castArray(node.items));
+  for (let i = 0, len = SUBSCHEMA_MAPS.length; i < len; i++) {
+    const map = node[SUBSCHEMA_MAPS[i]];
+    if (map && typeof map === 'object') appendArrayInPlace(children, Object.values(map as Record<string, unknown>));
+  }
+  for (let i = 0, len = SUBSCHEMAS.length; i < len; i++) children.push(node[SUBSCHEMAS[i]]);
+  for (let i = 0, len = SUBSCHEMA_LISTS.length; i < len; i++) {
+    const list = node[SUBSCHEMA_LISTS[i]];
+    if (Array.isArray(list)) appendArrayInPlace(children, list);
+  }
+
   let deepest = 0;
-  const properties = node.properties;
-  if (properties && typeof properties === 'object') {
-    const values = Object.values(properties as Record<string, unknown>);
-    for (let i = 0, len = values.length; i < len; i++) {
-      deepest = Math.max(deepest, schemaDepth(values[i]));
-    }
+  for (let i = 0, len = children.length; i < len; i++) deepest = Math.max(deepest, schemaDepth(children[i], root, refs));
+  const isContainer = schemaHasContainerType(node.type);
+  let depth = isContainer ? deepest + 1 : deepest;
+  // A reference stands in for the schema at this level.
+  if (typeof node.$ref === 'string') {
+    if (refs.has(node.$ref)) return Infinity;
+    depth = Math.max(depth, schemaDepth(resolveRef(root, node.$ref), root, new Set([...refs, node.$ref])));
   }
-  if (node.items !== undefined) {
-    deepest = Math.max(deepest, schemaDepth(node.items));
-  }
-  const variants = node.anyOf;
-  if (Array.isArray(variants)) {
-    for (let i = 0, len = variants.length; i < len; i++) {
-      deepest = Math.max(deepest, schemaDepth(variants[i]));
-    }
-  }
-  const type = node.type;
-  const isContainer = type === 'object' || type === 'array' || (Array.isArray(type) && (type.includes('object') || type.includes('array')));
-  return isContainer ? deepest + 1 : deepest;
+  return depth;
+}
+
+function schemaHasContainerType(type: unknown): boolean {
+  return type === 'object' || type === 'array' || (Array.isArray(type) && (type.includes('object') || type.includes('array')));
 }

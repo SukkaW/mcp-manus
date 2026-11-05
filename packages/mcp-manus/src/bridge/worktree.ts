@@ -1,4 +1,4 @@
-import { realpath } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { defaultExecFile } from '../credentials/exec';
 import type { ExecFile, ExecFileError } from '../credentials/exec';
@@ -34,16 +34,52 @@ export async function addWorktree(repo: string, branch: string, dest: string, ex
 
 export type WorktreeRemoval = 'removed' | 'dirty' | 'missing';
 
-/** A worktree with uncommitted changes is left alone; the branch stays in the repository either way (design D14.9). */
-export async function removeWorktree(repo: string, dest: string, execFile: ExecFile = defaultExecFile): Promise<WorktreeRemoval> {
-  const listed = await listWorktrees(repo, execFile);
-  // git resolves symlinks (`/tmp`, a moved `MANUS_MCP_ROOT`) but keeps the letter case it was given, while realpath also
-  // fixes the case; a path matching neither reads as missing, and `clean` would trash uncommitted work.
-  const real = path.join(await realpath(path.dirname(dest)).catch(() => path.dirname(dest)), path.basename(dest));
-  const entry = listed.find((worktree) => worktree.path === dest || worktree.path === real);
+/** `file` through the real path of its deepest existing ancestor, so a path whose directories are gone still resolves symlinks above them. */
+async function resolveExisting(file: string): Promise<string> {
+  const rest: string[] = [];
+  for (let current = file; ; current = path.dirname(current)) {
+    try {
+      // eslint-disable-next-line no-await-in-loop -- walks up until a directory exists
+      return path.join(await realpath(current), ...rest.toReversed());
+    } catch {
+      if (path.dirname(current) === current) return file;
+      rest.push(path.basename(current));
+    }
+  }
+}
+
+/**
+ * git's entry for `dest`. git resolves symlinks (`/tmp`, a moved `MANUS_MCP_ROOT`) but keeps the letter case it was given,
+ * while realpath also fixes the case, so the given path, the resolved one and the same directory on disk all count;
+ * matching none reads as missing, and `clean` would trash uncommitted work.
+ */
+async function findWorktree(listed: readonly WorktreeEntry[], dest: string): Promise<WorktreeEntry | undefined> {
+  // A symlink in place of the worktree points somewhere this task never created; following it could remove another worktree.
+  if ((await lstat(dest).catch(() => null))?.isSymbolicLink()) return undefined;
+  const real = await resolveExisting(dest);
+  const byPath = listed.find((worktree) => worktree.path === dest || worktree.path === real);
+  if (byPath) return byPath;
+  const target = await stat(dest).catch(() => null);
+  if (!target) return undefined;
+  for (let i = 0, len = listed.length; i < len; i++) {
+    // eslint-disable-next-line no-await-in-loop -- a handful of worktrees
+    const info = await stat(listed[i].path).catch(() => null);
+    if (info?.ino === target.ino && info.dev === target.dev) return listed[i];
+  }
+  return undefined;
+}
+
+/**
+ * A worktree with uncommitted changes is left alone; the branch stays in the repository either way (design D14.9).
+ * `moveAway` takes the directory out of place first (`clean` moves it to the Trash), and only git's entry is dropped
+ * afterwards: `git worktree remove --force` would delete ignored files (`.env`, `.manus/`, build output) for good.
+ */
+export async function removeWorktree(repo: string, dest: string, moveAway: () => Promise<void>, execFile: ExecFile = defaultExecFile): Promise<WorktreeRemoval> {
+  const entry = await findWorktree(await listWorktrees(repo, execFile), dest);
   if (!entry) return 'missing';
   if (!entry.prunable && (await git(execFile, dest, ['status', '--porcelain'])).trim() !== '') return 'dirty';
-  await git(execFile, repo, ['worktree', 'remove', '--force', dest]);
+  await moveAway();
+  await git(execFile, repo, ['worktree', 'remove', '--force', entry.path]);
   return 'removed';
 }
 

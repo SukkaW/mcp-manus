@@ -69,7 +69,7 @@ export function followTask(ctx: BridgeContext, loaded: LoadedTask): void {
         taskId,
         deadline: (ctx.timers?.now ?? Date.now)() + FOLLOW_MS,
         ...staleTurnWait(loaded.record, (ctx.timers?.now ?? Date.now)()),
-        confirmWaiting: () => waitingConfirmed(ctx, taskId)
+        confirmWaiting: (signal) => waitingConfirmed(ctx, taskId, signal)
       });
       const watched = currentTurn(loaded.record).n;
       const result = await syncTask(ctx, loaded, { ...outcomeSync(outcome), clearFollower: true, lockWaitMs: FOLLOWER_LOCK_WAIT_MS });

@@ -97,7 +97,7 @@ Waiting:
 - Claude Code with MCP tasks: `manus_delegate`, `manus_reply` and `manus_confirm` return a task handle at once, the host polls, and the same digest arrives when the task settles. Keep working meanwhile.
 - Otherwise the call blocks for `wait_seconds` and returns `status=running` when the task is still going. Continue with `manus_wait` or `manus_get`.
 - Several tasks in parallel: call `manus_delegate` once per task with `wait_seconds=0`, then `manus_wait` with every `task_id` and `mode=any`, handle whichever settled, repeat.
-- Without blocking this session: call `manus_delegate` with `wait_seconds=0`, invoke `mcp-manus` CLI with `mcp-manus wait <task_id>... [--mode any|all] [--timeout N]` as a background shell command, and you can keep working, and read its output when the shell exits. The server that started the task keeps syncing it while it runs, so the command reads no API key while that server keeps following it (once it stops, `wait` says so on stderr and polls the API itself); it prints the same `{ settled, results }` as `manus_wait` and exits 0 once the task has left `running`.
+- Without blocking this session: call `manus_delegate` with `wait_seconds=0`, invoke `mcp-manus` CLI with `mcp-manus wait <task_id>... [--mode any|all] [--timeout N]` as a background shell command, and you can keep working, and read its output when the shell exits. The server that started the task keeps syncing it while it runs, so the command reads no API key while that server keeps following it (once it stops, `wait` says so on stderr and polls the API itself); it prints the same `{ settled, results }` as `manus_wait` and exits 0 once the task has left `running`, or 1 when a task failed, `--timeout` ran out first, or the wait itself failed.
 
 ## Questions from Manus
 
@@ -124,7 +124,7 @@ Waiting:
 - `open_questions` are points Manus raised without blocking. Tell the user.
 - `notes` explains downgrades, skipped downloads and other deviations.
 - `credits` is what the task has consumed so far, also while it is still running.
-- `status=failed` means Manus declared it could not finish; `summary` has the reason. Continue with `manus_reply` or start over with a sharper brief.
+- `status=failed` means Manus declared it could not finish or stopped on an error. The reason is in `summary`, or in `notes` when Manus also left a summary; Manus does not always give one. Continue with `manus_reply` or start over with a sharper brief.
 - The full report is `report.md` next to `result.json`, the whole conversation is `transcript.md`, and `task_url` opens the task in Manus.
 
 ## Cost and limits

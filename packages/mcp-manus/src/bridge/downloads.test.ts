@@ -1,9 +1,9 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
-import { ManusClient } from 'manus-api';
+import { ManusApiError, ManusClient } from 'manus-api';
 import type { TaskAttachment, TaskEvent } from 'manus-api';
 import { FakeManus } from '../../test/fake-manus';
 import { BridgeError } from '../errors';
@@ -124,7 +124,8 @@ describe('bridge/downloads', () => {
           controller.enqueue(new Uint8Array(1024));
           if (++pulls === 3) stop.abort();
         }
-      })))
+      }))),
+      artifactList: () => Promise.reject(new Error('a cut-off download must not look for another link'))
     };
     // A budget the body cannot reach, so the signal is what ends it.
     const { outputs, notes } = await autoDownload(endless, dir, record(), finalMessage([fake.artifact('slow.bin', '')]), 1_000_000, stop.signal);
@@ -183,12 +184,74 @@ describe('bridge/downloads', () => {
     expect(outputs.files[0].local_path).toEqual('outputs/report-2.md');
     expect(await readFile(foreign, 'utf8')).toEqual('in progress');
 
-    let failure: unknown;
-    await downloadTo(client, fresh.url!, path.join(dir, 'outputs', 'report.md')).catch((error: unknown) => {
-      failure = error;
-    });
-    expect((failure as NodeJS.ErrnoException).code).toEqual('EEXIST');
+    const saved = await downloadTo(client, fresh.url!, path.join(dir, 'outputs'), 'report.md');
+    expect(saved.path).toEqual(path.join(dir, 'outputs', 'report-3.md'));
     expect(await readFile(foreign, 'utf8')).toEqual('in progress');
+  });
+
+  it('never replaces a file that appears under the chosen name while the body streams', async () => {
+    const dir = await taskDir();
+    const taken = path.join(dir, 'notes.md');
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await writeFile(taken, 'mine');
+        controller.enqueue(new TextEncoder().encode('artifact'));
+        controller.close();
+      }
+    }, { highWaterMark: 0 });
+    const saved = await downloadTo({ downloadFromUrl: () => Promise.resolve(new Response(body)) }, 'https://storage.test/notes.md', dir, 'notes.md');
+    expect(saved.path).toEqual(path.join(dir, 'notes-2.md'));
+    expect(await readFile(taken, 'utf8')).toEqual('mine');
+    expect(await readFile(saved.path, 'utf8')).toEqual('artifact');
+    expect((await readdir(dir)).sort()).toEqual(['notes-2.md', 'notes.md']);
+  });
+
+  it('clears a .part a crashed download left in outputs/, so its name is used again', async () => {
+    const dir = await taskDir();
+    await mkdir(path.join(dir, 'outputs'));
+    const orphan = path.join(dir, 'outputs', 'report.md.part');
+    await writeFile(orphan, 'half');
+    const old = new Date(Date.now() - (20 * 60 * 1000));
+    await utimes(orphan, old, old);
+    const { outputs } = await autoDownload(client, dir, record(), finalMessage([fake.artifact('report.md', 'new')]), 100);
+    expect(outputs.files[0].local_path).toEqual('outputs/report.md');
+    expect(await readdir(path.join(dir, 'outputs'))).toEqual(['report.md']);
+  });
+
+  it('manus_download leaves what its call has no time left for to a later call', async () => {
+    const dir = await taskDir();
+    const late = fake.artifact('late.md', 'x');
+    const requests = fake.requests.length;
+    const { outputs, notes } = await downloadArtifacts(client, dir, record(), finalMessage([late]), { signal: AbortSignal.abort() });
+    expect(outputs.files).toEqual([]);
+    expect(notes).toEqual(['late.md was not downloaded within this call; call manus_download again.']);
+    expect(fake.requests.length).toEqual(requests);
+  });
+
+  it('cuts the fresh-link lookup off with the call\'s signal', async () => {
+    const dir = await taskDir();
+    const hanging: Parameters<typeof autoDownload>[0] = {
+      downloadFromUrl: () => Promise.reject(new ManusApiError('fetch failed', { status: 0, code: 'network' })),
+      artifactList: (_params, signal) => new Promise((_resolve, reject) => {
+        if (signal?.aborted) reject(new Error('aborted'));
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      })
+    };
+    const { outputs, notes } = await autoDownload(hanging, dir, record(), finalMessage([fake.artifact('slow.md', 'x')]), 100, AbortSignal.timeout(100));
+    expect(outputs.files).toEqual([]);
+    expect(notes).toEqual(['slow.md was not downloaded within this call; manus_get downloads it.']);
+  });
+
+  it('downloads automatically through a fresh link when the stored one has expired', async () => {
+    const dir = await taskDir();
+    const stored = fake.artifact('expired.md', 'old link');
+    fake.refuse(stored.url!);
+    const fresh = fake.artifact('expired.md', 'fresh link');
+    fake.artifacts = [{ id: 'art-2', task_id: 'T1', filename: 'expired.md', url: fresh.url }];
+    const { outputs, notes } = await autoDownload(client, dir, record(), finalMessage([stored]), 100);
+    expect(notes).toEqual([]);
+    expect(outputs.files.map((file) => file.local_path)).toEqual(['outputs/expired.md']);
+    expect(await readFile(path.join(dir, 'outputs', 'expired.md'), 'utf8')).toEqual('fresh link');
   });
 
   it('manus_download fetches named artifacts into another directory and falls back to artifact.list for a refused link', async () => {

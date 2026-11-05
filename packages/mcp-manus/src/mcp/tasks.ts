@@ -3,7 +3,7 @@ import type { CallToolResult, McpServer, ServerContext } from '@modelcontextprot
 import { ManusApiError } from 'manus-api';
 import type { Task } from 'manus-api';
 import { z } from 'zod';
-import { BridgeError, digestTask, loadTask, syncTask, waitingConfirmed } from '../bridge/delegate';
+import { BridgeError, callLimits, digestTask, loadTask, SyncTimeoutError, syncTask, waitingConfirmed } from '../bridge/delegate';
 import type { BridgeContext, LoadedTask } from '../bridge/delegate';
 import { isActive, NOT_FOUND_GRACE_MS, STALE_TERMINAL_GRACE_MS, trustsTerminal } from '../bridge/poll';
 import type { BridgeResult } from '../bridge/result';
@@ -174,10 +174,10 @@ export async function getTaskState(ctx: BridgeContext, handle: string): Promise<
 
   let result: BridgeResult;
   try {
-    result = await syncTask(ctx, loaded, { task, fetchEvents: true });
+    result = await syncTask(ctx, loaded, { task, fetchEvents: true, ...callLimits(ctx) });
   } catch (error) {
-    // Another sync of this task is still running; it has the answer soon.
-    if (error instanceof LockTimeoutError) return working(statusMessage);
+    // Another sync of this task is still running, or Manus answered slowly; a later call has the answer.
+    if (error instanceof LockTimeoutError || error instanceof SyncTimeoutError) return working(statusMessage);
     if (error instanceof BridgeError) return failed(error.message);
     throw transient(error);
   }

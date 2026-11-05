@@ -3,7 +3,7 @@ import { expect } from 'earl';
 import { ManusApiError } from 'manus-api';
 import type { Task } from 'manus-api';
 import { fakeTimers } from '../../test/fake-manus';
-import { waitForTask } from './poll';
+import { DEADLINE_READ_MS, waitForTask } from './poll';
 
 function scriptedClient(statuses: Array<Task['status'] | 'not_found' | 'network' | 'http_502'>) {
   let calls = 0;
@@ -21,6 +21,53 @@ function scriptedClient(statuses: Array<Task['status'] | 'not_found' | 'network'
 }
 
 describe('bridge/poll', () => {
+  it('lets a read at or past the deadline run DEADLINE_READ_MS, then cuts it off as an outage', async () => {
+    const timers = fakeTimers();
+    const abortedAtStart: boolean[] = [];
+    const client = {
+      taskDetail(_taskId: string, signal?: AbortSignal) {
+        abortedAtStart.push(signal!.aborted);
+        return new Promise<never>((_resolve, reject) => {
+          signal!.addEventListener('abort', () => reject(new ManusApiError('aborted', { status: 0, code: 'network' })), { once: true });
+        });
+      }
+    };
+    const started = Date.now();
+    const outcome = await waitForTask({ client, taskId: 't', deadline: timers.now() - 1000, requireRunningFirst: false, ...timers });
+    expect(outcome.settled).toEqual(false);
+    expect(abortedAtStart).toEqual([false]);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(DEADLINE_READ_MS - 100);
+  }).timeout(DEADLINE_READ_MS + 5000);
+
+  it('gives each read a signal that the wait\'s own signal also ends, and a confirmation check the same one', async () => {
+    const timers = fakeTimers();
+    const stop = new AbortController();
+    const seen: AbortSignal[] = [];
+    const client = {
+      taskDetail(taskId: string, signal?: AbortSignal) {
+        seen.push(signal!);
+        return Promise.resolve({ task: { id: taskId, status: 'waiting' as const } });
+      }
+    };
+    const outcome = await waitForTask({
+      client,
+      taskId: 't',
+      deadline: timers.now() + 600000,
+      requireRunningFirst: false,
+      signal: stop.signal,
+      confirmWaiting(signal) {
+        seen.push(signal);
+        stop.abort();
+        return Promise.reject(new Error('cut off'));
+      },
+      ...timers
+    });
+    expect(outcome.aborted).toEqual(true);
+    expect(seen.length).toEqual(2);
+    expect(seen[0]).toEqual(seen[1]);
+    expect(seen[0].aborted).toEqual(true);
+  });
+
   it('rides out network errors and 5xx for two minutes, then surfaces them', async () => {
     const timers = fakeTimers();
     const client = scriptedClient(['running', 'network', 'http_502', 'running', 'stopped']);

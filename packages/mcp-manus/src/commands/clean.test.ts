@@ -3,13 +3,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'mocha';
 import { expect } from 'earl';
+import { wait } from 'foxts/wait';
 import { resolvePaths } from '../config/paths';
 import type { BridgePaths } from '../config/paths';
 import type { ExecFile } from '../credentials/exec';
 import { TASK_FILES } from '../records/layout';
-import { listTasks, newTaskRecord, writeTaskRecord } from '../records/task-record';
+import { listTasks, newTaskRecord, readTaskRecord, withSyncLock, writeTaskRecord } from '../records/task-record';
 import type { TaskRecord, TaskRecordStatus } from '../records/task-record';
 import { cleanTasks } from './clean';
+import type { CleanCandidate } from './clean';
 import { filterTasks, formatTaskRows, parseDuration } from './list';
 
 async function seed(paths: BridgePaths, name: string, status: TaskRecordStatus, syncedAt: string, extra: Partial<TaskRecord> = {}): Promise<string> {
@@ -82,5 +84,20 @@ describe('commands/list and clean', () => {
     expect(second.map((candidate) => [candidate.task.record.short_id, candidate.outcome])).toEqual([['eeeeee', 'trashed']]);
     expect(gitCalls.some((args) => args[2] === 'worktree' && args[3] === 'remove')).toEqual(true);
     expect((await listTasks(paths)).map((task) => task.record.short_id)).toEqual(['cccccc', 'dddddd']);
+  });
+
+  it('waits for a sync holding the task and keeps a task it updated', async () => {
+    const own = resolvePaths({ MANUS_MCP_ROOT: path.join(root, 'locked') });
+    const dir = await seed(own, '2026-10-05_0900_claude_busy_ffffff', 'completed', '2026-10-05T09:30:00+08:00');
+    let cleaning: Promise<CleanCandidate[]> | undefined;
+    await withSyncLock(own, 'ffffff', async () => {
+      cleaning = cleanTasks(own, { olderThanMs: 7 * 86_400_000, yes: true, trashDir: path.join(root, 'trash-locked'), now });
+      await wait(100);
+      const record = await readTaskRecord(dir);
+      record.last_synced_at = '2026-10-30T11:59:00+08:00';
+      await writeTaskRecord(dir, record);
+    });
+    expect((await cleaning!).map((candidate) => [candidate.outcome, candidate.detail])).toEqual([['skipped', 'updated since it was listed (now completed)']]);
+    expect((await listTasks(own)).map((task) => task.record.short_id)).toEqual(['ffffff']);
   });
 });

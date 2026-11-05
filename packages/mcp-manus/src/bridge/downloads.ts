@@ -1,6 +1,6 @@
 import type { Buffer } from 'node:buffer';
-import { createWriteStream } from 'node:fs';
-import { mkdir, rename, rm, stat } from 'node:fs/promises';
+import { link, mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -44,12 +44,54 @@ class BudgetExceededError extends Error {
 
 type DownloadClient = Pick<ManusClient, 'downloadFromUrl'>;
 
+const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
+
+/** Opens `<dest>.part` exclusively, moving on to the next free name while another download holds one. */
+async function openPart(dir: string, name: string): Promise<{ dest: string, file: FileHandle }> {
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop -- probes names in order
+    const dest = await freePath(dir, name);
+    try {
+      // eslint-disable-next-line no-await-in-loop -- see above
+      return { dest, file: await open(`${dest}.part`, 'wx', 0o600) };
+    } catch (error) {
+      if (errorCode(error) !== 'EEXIST') throw error;
+    }
+  }
+}
+
 /**
- * Streams one artifact to `dest` through a `.part` file. `maxBytes` caps the body: a known
- * content length is checked first, an unknown one is cut off while streaming, and the partial
- * file is removed either way.
+ * Gives the finished `.part` its name. `link` fails on a name taken meanwhile, where `rename` would replace that file;
+ * a volume without hard links (FAT, some network shares) falls back to `rename` of a name seen free just before.
  */
-export async function downloadTo(client: DownloadClient, url: string, dest: string, maxBytes?: number, signal?: AbortSignal): Promise<number> {
+async function publish(part: string, dest: string, dir: string, name: string): Promise<string> {
+  let target = dest;
+  for (;;) {
+    try {
+      // eslint-disable-next-line no-await-in-loop -- tries names in order
+      await link(part, target);
+      // eslint-disable-next-line no-await-in-loop -- runs once, after the link
+      await rm(part, { force: true });
+      return target;
+    } catch (error) {
+      // eslint-disable-next-line no-await-in-loop -- see above
+      if (errorCode(error) !== 'EEXIST' && !(await exists(target))) {
+        // eslint-disable-next-line no-await-in-loop -- runs once, as the last resort
+        await rename(part, target);
+        return target;
+      }
+    }
+    // eslint-disable-next-line no-await-in-loop -- see above
+    target = await freePath(dir, name);
+  }
+}
+
+/**
+ * Streams one artifact into `dir` through a `.part` file, under `name` or the next free name, and returns where it
+ * went. Never overwrites. `maxBytes` caps the body: a known content length is checked first, an unknown one is cut
+ * off while streaming, and the partial file is removed either way.
+ */
+export async function downloadTo(client: DownloadClient, url: string, dir: string, name: string, maxBytes?: number, signal?: AbortSignal): Promise<{ path: string, bytes: number }> {
   const res = await client.downloadFromUrl(url, signal);
   const header = res.headers.get('content-length');
   const length = header === null ? undefined : Number(header);
@@ -57,9 +99,16 @@ export async function downloadTo(client: DownloadClient, url: string, dest: stri
     await res.body?.cancel();
     throw new BudgetExceededError(`${length} bytes`);
   }
-  if (!res.body) throw new BridgeError(`The download of ${path.basename(dest)} returned no body.`);
+  if (!res.body) throw new BridgeError(`The download of ${name} returned no body.`);
 
-  const part = `${dest}.part`;
+  let opened: { dest: string, file: FileHandle };
+  try {
+    opened = await openPart(dir, name);
+  } catch (error) {
+    await res.body.cancel();
+    throw error;
+  }
+  const part = `${opened.dest}.part`;
   let bytes = 0;
   const meter = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
@@ -69,14 +118,28 @@ export async function downloadTo(client: DownloadClient, url: string, dest: stri
     }
   });
   try {
-    await pipeline(res.body, meter, createWriteStream(part, { flags: 'wx', mode: 0o600 }), { signal });
-    await rename(part, dest);
+    await pipeline(res.body, meter, opened.file.createWriteStream(), { signal });
+    return { path: await publish(part, opened.dest, dir, name), bytes };
   } catch (error) {
-    // EEXIST: the `.part` was already there, so it belongs to another download and is left alone.
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await rm(part, { force: true });
+    await rm(part, { force: true });
     throw error;
   }
-  return bytes;
+}
+
+/** A `.part` untouched for this long was left by a download that died: the transfer timeout ends a live one sooner. */
+const ORPHAN_PART_MS = 15 * 60 * 1000;
+
+/** Frees the names that crashed downloads left `.part` files under. Only syncs write to `outputs/`, one at a time. */
+async function removeOrphanParts(outputsDir: string): Promise<void> {
+  const names = await readdir(outputsDir).catch((): string[] => []);
+  for (let i = 0, len = names.length; i < len; i++) {
+    if (!names[i].endsWith('.part')) continue;
+    const file = path.join(outputsDir, names[i]);
+    // eslint-disable-next-line no-await-in-loop -- a handful of files
+    const info = await stat(file).catch(() => null);
+    // eslint-disable-next-line no-await-in-loop -- see above
+    if (info && Date.now() - info.mtimeMs > ORPHAN_PART_MS) await rm(file, { force: true });
+  }
 }
 
 export interface DownloadOutcome {
@@ -110,7 +173,7 @@ export async function removeAddedOutputs(dir: string, before: TaskOutputsRecord 
  * already fetched or skipped are left alone, so repeated syncs cost nothing (design D5, D14.6).
  * Files cut off by `signal` are not recorded, so the next sync fetches them.
  */
-export async function autoDownload(client: DownloadClient, dir: string, record: TaskRecord, events: readonly TaskEvent[], maxMb: number, signal?: AbortSignal): Promise<DownloadOutcome> {
+export async function autoDownload(client: ArtifactClient, dir: string, record: TaskRecord, events: readonly TaskEvent[], maxMb: number, signal?: AbortSignal): Promise<DownloadOutcome> {
   const outputs = emptyOutputs(record);
   const notes: string[] = [];
   const known = [...outputs.files, ...outputs.skipped];
@@ -120,6 +183,7 @@ export async function autoDownload(client: DownloadClient, dir: string, record: 
   const budget = maxMb * BYTES_PER_MB;
   const outputsDir = path.join(dir, TASK_FILES.outputs);
   const attachments = outputAttachments(events);
+  let prepared = false;
   for (let i = 0, len = attachments.length; i < len; i++) {
     const attachment = attachments[i];
     const name = safeFileName(attachment, i);
@@ -133,15 +197,18 @@ export async function autoDownload(client: DownloadClient, dir: string, record: 
       notes.push(`${name} was not downloaded within this call; manus_get downloads it.`);
       continue;
     }
-    // eslint-disable-next-line no-await-in-loop -- sequential downloads share one budget
-    await mkdir(outputsDir, { recursive: true, mode: 0o700 });
-    // eslint-disable-next-line no-await-in-loop -- see above
-    const dest = await freePath(outputsDir, name);
-    try {
+    if (!prepared) {
+      // eslint-disable-next-line no-await-in-loop -- runs once, before the first download
+      await mkdir(outputsDir, { recursive: true, mode: 0o700 });
       // eslint-disable-next-line no-await-in-loop -- see above
-      const bytes = await downloadTo(client, attachment.url, dest, budget - used, signal);
-      used += bytes;
-      outputs.files.push({ name, local_path: path.relative(dir, dest), bytes, file_uid: uid });
+      await removeOrphanParts(outputsDir);
+      prepared = true;
+    }
+    try {
+      // eslint-disable-next-line no-await-in-loop -- sequential downloads share one budget
+      const saved = await downloadWithFallback(client, record.task_id!, attachment, outputsDir, name, signal, budget - used);
+      used += saved.bytes;
+      outputs.files.push({ name, local_path: path.relative(dir, saved.path), bytes: saved.bytes, file_uid: uid });
     } catch (error) {
       if (signal?.aborted) {
         notes.push(`${name} was not downloaded within this call; manus_get downloads it.`);
@@ -158,7 +225,9 @@ export async function autoDownload(client: DownloadClient, dir: string, record: 
 export interface DownloadRequest {
   names?: readonly string[],
   /** A validated absolute directory; default `outputs/` in the task directory. */
-  destDir?: string
+  destDir?: string,
+  /** Ends downloads that would keep the call past its time. */
+  signal?: AbortSignal
 }
 
 type ArtifactClient = Pick<ManusClient, 'downloadFromUrl' | 'artifactList'>;
@@ -187,44 +256,49 @@ export async function downloadArtifacts(client: ArtifactClient, dir: string, rec
   await mkdir(destDir, { recursive: true, mode: 0o700 });
   for (let i = 0, len = selected.length; i < len; i++) {
     const { attachment, name } = selected[i];
-    // eslint-disable-next-line no-await-in-loop -- sequential downloads
-    const dest = await freePath(destDir, name);
+    if (request.signal?.aborted) {
+      notes.push(`${name} was not downloaded within this call; call manus_download again.`);
+      continue;
+    }
     try {
-      // eslint-disable-next-line no-await-in-loop -- see above
-      const bytes = await downloadWithFallback(client, record.task_id!, attachment, dest);
+      // eslint-disable-next-line no-await-in-loop -- sequential downloads
+      const saved = await downloadWithFallback(client, record.task_id!, attachment, destDir, name, request.signal);
       outputs.files.push({
         name,
-        local_path: dest.startsWith(`${dir}${path.sep}`) ? path.relative(dir, dest) : dest,
-        bytes,
+        local_path: saved.path.startsWith(`${dir}${path.sep}`) ? path.relative(dir, saved.path) : saved.path,
+        bytes: saved.bytes,
         file_uid: attachment.file_uid ?? null
       });
       outputs.skipped = outputs.skipped.filter((entry) => !sameArtifact(entry, attachment.file_uid ?? null, name));
     } catch (error) {
-      notes.push(`${name} could not be downloaded: ${describeError(error)}`);
+      notes.push(request.signal?.aborted
+        ? `${name} was not downloaded within this call; call manus_download again.`
+        : `${name} could not be downloaded: ${describeError(error)}`);
     }
   }
   return { outputs, notes };
 }
 
 /** The message's signed link first; when it is missing or refused, `artifact.list` supplies a fresh one. */
-async function downloadWithFallback(client: ArtifactClient, taskId: string, attachment: TaskAttachment, dest: string): Promise<number> {
+/** The link stored with the message may have expired by a later sync, so a refused one is retried with a fresh link. */
+async function downloadWithFallback(client: ArtifactClient, taskId: string, attachment: TaskAttachment, dir: string, name: string, signal?: AbortSignal, maxBytes?: number): Promise<{ path: string, bytes: number }> {
   if (attachment.url) {
     try {
-      return await downloadTo(client, attachment.url, dest);
+      return await downloadTo(client, attachment.url, dir, name, maxBytes, signal);
     } catch (error) {
-      if (!(error instanceof ManusApiError)) throw error;
+      if (!(error instanceof ManusApiError) || signal?.aborted) throw error;
     }
   }
-  const fresh = await freshArtifactUrl(client, taskId, attachment);
+  const fresh = await freshArtifactUrl(client, taskId, attachment, signal);
   if (!fresh) throw new BridgeError('no valid download link (the message link was refused and artifact.list has no entry for it)');
-  return downloadTo(client, fresh, dest);
+  return downloadTo(client, fresh, dir, name, maxBytes, signal);
 }
 
-async function freshArtifactUrl(client: Pick<ManusClient, 'artifactList'>, taskId: string, attachment: TaskAttachment): Promise<string | undefined> {
+async function freshArtifactUrl(client: Pick<ManusClient, 'artifactList'>, taskId: string, attachment: TaskAttachment, signal?: AbortSignal): Promise<string | undefined> {
   let cursor: string | undefined;
   for (let page = 0; page < FALLBACK_PAGES; page++) {
     // eslint-disable-next-line no-await-in-loop -- cursor pagination
-    const list = await client.artifactList({ limit: FALLBACK_PAGE_SIZE, cursor });
+    const list = await client.artifactList({ limit: FALLBACK_PAGE_SIZE, cursor }, signal);
     for (let i = 0, len = list.data.length; i < len; i++) {
       const artifact = list.data[i];
       if (artifact.task_id === taskId && artifact.url && artifact.filename === attachment.filename) return artifact.url;
