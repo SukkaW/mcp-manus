@@ -1,6 +1,6 @@
 {
   "name": "mcp-manus",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Use Manus from Claude Code and Codex: delegate tasks over MCP, run them on your Mac or in the Manus cloud sandbox, and get the results back",
   "repository": {
     "type": "git",
